@@ -20,6 +20,9 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'usage-meters'
 /** Início do cluster direito: fica à esquerda dos readouts do chat. */
 const ORDER = { anthropic: 1, openai: 2, google: 3 }
+/** Altura da barra de status com os anéis duplos (o padrão do app é 1.25rem). */
+const BAR_HEIGHT = '1.75rem'
+const RING_SIZE = 24
 const POLL_MS = 60_000
 const POLL_LOADING_MS = 3_000
 const WARN_AT = 75
@@ -94,17 +97,29 @@ export function levelFor(percent) {
   return 'ok'
 }
 
-/** Cor de cada provedor: Anthropic #DF735C, Google azul, OpenAI cinza-claro. */
+/** Cor de cada provedor no anel de fora (janela de 5 h). */
 export const PROVIDER_COLOR = {
   anthropic: '#DF735C',
   google: '#4285F4',
   openai: '#C4C7CC'
 }
 
-/** Cor do progresso: a do provedor; vermelho do tema a partir de 90% para o alerta não passar batido. */
-export function colorFor(id, percent) {
-  if (levelFor(percent) === 'crit') return 'var(--ui-red, #E5484D)'
-  return PROVIDER_COLOR[id] ?? 'var(--ui-accent)'
+/** Versão mais escura do anel de dentro (uso semanal). */
+export const PROVIDER_COLOR_DARK = {
+  anthropic: '#A8503D',
+  google: '#2B5DB5',
+  openai: '#8C9099'
+}
+
+const CRIT_COLOR = 'var(--ui-red, #E5484D)'
+const CRIT_COLOR_DARK = 'color-mix(in srgb, var(--ui-red, #E5484D) 68%, black)'
+
+/** Cor do progresso: a do provedor; vermelho a partir de 90% para o alerta não passar batido.
+ *  `dark` = anel de dentro (semanal). */
+export function colorFor(id, percent, dark = false) {
+  if (levelFor(percent) === 'crit') return dark ? CRIT_COLOR_DARK : CRIT_COLOR
+  const table = dark ? PROVIDER_COLOR_DARK : PROVIDER_COLOR
+  return table[id] ?? 'var(--ui-accent)'
 }
 
 export function windowByKey(provider, key) {
@@ -113,6 +128,16 @@ export function windowByKey(provider, key) {
 
 export function primaryWindow(provider) {
   return windowByKey(provider, provider?.primary)
+}
+
+/** Janela do anel de dentro: a semanal da mesma conta/grupo do anel de fora (mais gasta, se houver várias). */
+export function weeklyWindow(provider) {
+  const primary = primaryWindow(provider)
+  if (!primary || primary.kind !== 'five_hour') return null
+  const weekly = (provider.windows ?? []).filter(w => w.kind === 'weekly' && w.scope === 'account' && w.used_percent != null)
+  const sameGroup = weekly.filter(w => (w.group ?? null) === (primary.group ?? null))
+  const pool = sameGroup.length ? sameGroup : weekly
+  return pool.length ? pool.reduce((a, b) => (b.used_percent > a.used_percent ? b : a)) : null
 }
 
 export function roundPercent(value) {
@@ -168,34 +193,43 @@ function useLocale() {
   }
 }
 
-function Ring({ percent, id, size = 18 }) {
-  const stroke = 2
-  const radius = (size - stroke) / 2
+function Arc({ center, radius, stroke, percent, color }) {
   const circumference = 2 * Math.PI * radius
   const fraction = percent == null ? 0 : Math.min(1, Math.max(0, percent / 100))
-  const color = colorFor(id, percent)
+  return [
+    jsx('circle', {
+      key: 'track', cx: center, cy: center, r: radius, fill: 'none', strokeWidth: stroke, stroke: 'var(--ui-stroke-secondary)'
+    }),
+    jsx('circle', {
+      key: 'value', cx: center, cy: center, r: radius, fill: 'none', strokeWidth: stroke, stroke: color, strokeLinecap: 'round',
+      strokeDasharray: `${fraction * circumference} ${circumference}`,
+      transform: `rotate(-90 ${center} ${center})`,
+      style: { transition: 'stroke-dasharray 400ms ease, stroke 200ms ease' }
+    })
+  ]
+}
+
+/** Anel de fora = janela de 5 h; anel de dentro = semanal (mais escuro). */
+function Ring({ percent, weeklyPercent, id, size = RING_SIZE }) {
+  const stroke = 2
   const center = size / 2
+  const outer = (size - stroke) / 2
+  const inner = outer - stroke - 2
   return jsxs('svg', {
     width: size, height: size, viewBox: `0 0 ${size} ${size}`, 'aria-hidden': true, className: 'shrink-0',
     children: [
-      jsx('circle', {
-        cx: center, cy: center, r: radius, fill: 'none', strokeWidth: stroke, stroke: 'var(--ui-stroke-secondary)'
-      }),
-      jsx('circle', {
-        cx: center, cy: center, r: radius, fill: 'none', strokeWidth: stroke, stroke: color, strokeLinecap: 'round',
-        strokeDasharray: `${fraction * circumference} ${circumference}`,
-        transform: `rotate(-90 ${center} ${center})`,
-        style: { transition: 'stroke-dasharray 400ms ease, stroke 200ms ease' }
-      }),
+      ...Arc({ center, radius: outer, stroke, percent, color: colorFor(id, percent) }),
+      weeklyPercent !== undefined &&
+        Arc({ center, radius: inner, stroke, percent: weeklyPercent, color: colorFor(id, weeklyPercent, true) }),
       jsx('text', {
         x: center, y: center, textAnchor: 'middle', dominantBaseline: 'central', fill: 'currentColor',
-        style: { fontSize: size * 0.42, fontWeight: 600 }, children: MONOGRAM[id] ?? '?'
+        style: { fontSize: size * 0.3, fontWeight: 600 }, children: MONOGRAM[id] ?? '?'
       })
     ]
   })
 }
 
-function Bar({ percent, id }) {
+function Bar({ percent, id, dark = false }) {
   return jsx('div', {
     className: 'h-1 w-full overflow-hidden rounded-full',
     style: { background: 'var(--ui-stroke-secondary)' },
@@ -206,7 +240,7 @@ function Bar({ percent, id }) {
     children: jsx('div', {
       className: 'h-full rounded-full',
       style: {
-        width: `${percent ?? 0}%`, background: colorFor(id, percent), transition: 'width 400ms ease, background 200ms ease'
+        width: `${percent ?? 0}%`, background: colorFor(id, percent, dark), transition: 'width 400ms ease, background 200ms ease'
       }
     })
   })
@@ -226,7 +260,7 @@ function WindowRow({ w, id, locale, t }) {
           jsx('span', { className: 'tabular-nums text-(--ui-text-secondary)', children: percent == null ? '—' : t('used', percent) })
         ]
       }),
-      jsx(Bar, { percent: w.used_percent, id })
+      jsx(Bar, { percent: w.used_percent, id, dark: w.kind !== 'five_hour' })
     ]
   })
 }
@@ -274,13 +308,18 @@ function TipBody({ provider, locale, t }) {
     return jsx('div', { children: `${provider.label} · ${provider.message || t('unavailable')}` })
   }
   const what = primary.kind === 'weekly' ? t('tipWeekly') : t('tipFiveHour')
+  const weekly = weeklyWindow(provider)
   const scope = primary.group ? ` (${primary.group})` : ''
   const reset = formatReset(primary.resets_at, locale, t)
   return jsxs('div', {
     className: 'flex flex-col gap-0.5',
     children: [
       jsx('div', { children: `${provider.label} · ${t('tipUsed', roundPercent(primary.used_percent), what)}${scope}` }),
-      reset && jsx('div', { className: 'opacity-70', children: reset })
+      reset && jsx('div', { className: 'opacity-70', children: reset }),
+      weekly && jsx('div', {
+        className: 'mt-1',
+        children: t('tipUsed', roundPercent(weekly.used_percent), t('tipWeekly'))
+      })
     ]
   })
 }
@@ -296,6 +335,8 @@ function Meter({ ctx, id }) {
 
   const primary = primaryWindow(provider)
   const percent = roundPercent(primary?.used_percent)
+  const weekly = weeklyWindow(provider)
+  const weeklyPercent = weekly ? roundPercent(weekly.used_percent) : undefined
 
   const refresh = async () => {
     try {
@@ -322,7 +363,7 @@ function Meter({ ctx, id }) {
               provider.status === 'error' && 'opacity-60'
             ),
             children: [
-              jsx(Ring, { percent, id }),
+              jsx(Ring, { percent, weeklyPercent, id }),
               jsx('span', { children: percent == null ? '—' : `${percent}%` })
             ]
           })
@@ -342,6 +383,12 @@ export default {
   description: 'Plan usage limits for Anthropic, OpenAI and Google in the status bar.',
   register(ctx) {
     ctx.i18n.register({ en: EN, pt: PT, 'pt-BR': PT, es: ES })
+    // A barra de status do app tem altura fixa (h-5); com dois anéis ela precisa de mais.
+    // O estilo some junto com o plugin (onDispose).
+    const style = document.createElement('style')
+    style.textContent = `footer[data-slot='statusbar'] { height: ${BAR_HEIGHT}; }`
+    document.head.append(style)
+    ctx.onDispose(() => style.remove())
     for (const id of ['anthropic', 'openai', 'google']) {
       ctx.register({
         id: `meter-${id}`,
