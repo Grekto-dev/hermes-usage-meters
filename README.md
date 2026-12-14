@@ -1,41 +1,77 @@
 # usage-meters
 
-Medidores de limite de uso do plano na barra de status do Hermes Desktop: **Anthropic**, **OpenAI** (Codex) e **Google** (Antigravity).
+Plan usage meters for **Anthropic**, **OpenAI** (Codex) and **Google** (Antigravity) in the [Hermes Desktop](https://github.com/NousResearch/hermes-agent) status bar.
 
-Cada medidor é um anel de progresso com a janela de 5 horas. O tooltip mostra o percentual e quando redefine; o clique abre o painel com todas as janelas (5 h, semanal, por modelo), cada uma com sua barra.
+![Status bar with the three meters](docs/status-bar.png)
 
-## De onde vêm os dados
+Each provider gets one double ring:
 
-| Provedor | Fonte | Credencial |
+- **outer ring**: the last-5-hours window, in the provider's colour (Anthropic `#DF735C`, Google `#4285F4`, OpenAI `#C4C7CC`);
+- **inner ring**: the weekly window, in a darker shade of the same colour;
+- both turn red at 90% or more.
+
+The number next to the ring is the 5-hour percentage. Hover for a tooltip (percentage used, when it resets, weekly usage). Click for the full panel, one bar per window (5 h, weekly, per model):
+
+![Usage panel](docs/popover.png)
+
+A meter hides itself when its provider is not connected (or `agy` is not installed).
+
+## Where the data comes from
+
+| Provider | Source | Credential |
 |---|---|---|
-| Anthropic | `agent.account_usage.fetch_account_usage("anthropic")` (o mesmo caminho de `/usage` e `hermes usage`) | a conta OAuth que o usuário já conectou no Hermes |
-| OpenAI | `fetch_account_usage("openai-codex")` | o login do Codex já feito no Hermes |
-| Google | `agy -p "/usage" --output-format json` (CLI oficial, modo headless) | o login do próprio `agy` |
+| Anthropic | `agent.account_usage.fetch_account_usage("anthropic")`, the same path as `/usage` and `hermes usage` | the OAuth account already connected in Hermes |
+| OpenAI | `fetch_account_usage("openai-codex")` | the Codex sign-in already done in Hermes |
+| Google | `agy -p "/usage" --output-format json` (official CLI, headless mode) | the sign-in of `agy` itself |
 
-O plugin nunca lê, copia nem registra token ou cookie: a resolução de credenciais é do Hermes (Anthropic/OpenAI) e do `agy` (Google). Para o Google ele segue as regras da Google para uso do Antigravity em outras ferramentas: só o CLI headless `-p`, sem API interna, sem alterar o binário, sem pool de contas. O `/usage` do `agy` não abre conversa nem gasta tokens.
+The plugin never reads, copies, stores or logs a token or a cookie: credentials are resolved by Hermes (Anthropic, OpenAI) and by `agy` (Google). For Google it follows Google's rules for using Antigravity from other tools: only the headless `-p` CLI, no internal APIs, no modified binary, no account pooling. `agy -p "/usage"` opens no conversation and spends no tokens.
 
-Um medidor some sozinho quando o provedor não está conectado (ou o `agy` não está instalado).
+## Disclosures
 
-## Frequência
+What you may want to know before installing:
 
-Anthropic e OpenAI: no máximo uma consulta a cada 90 s. Google: a cada 5 min (o `agy` sobe um processo, ~7 s). A interface lê um cache em memória e atualiza em segundo plano; o botão de atualizar respeita um intervalo mínimo de 15 s. Nada é gravado em disco.
+- **Network.** Through Hermes: the Anthropic OAuth usage endpoint and the ChatGPT/Codex usage endpoint. Through `agy`: whatever Google's CLI calls for `/usage`. The plugin makes no other network calls and sends no telemetry.
+- **Shell command.** It runs `agy -p "/usage" --output-format json` (about 7 s, ~4 s of CPU) in `~/.hermes/plugin-data/usage-meters/`. Nothing else is executed.
+- **Background work.** One short-lived thread per provider refreshes an in-memory cache: Anthropic and OpenAI at most every 90 s, Google every 5 min. The manual refresh button has a 15 s floor. Nothing is written to disk.
+- **Status-bar height.** The desktop half injects one CSS rule that raises the app's status bar from `1.25rem` to `1.75rem` so the double rings fit. It is removed when the plugin is disabled. The SDK has no hook for the status-bar height yet.
+- **Multi-profile gateways.** In a multiplexed gateway, the background thread enters the profile's credential scope through the public `agent.secret_scope` API before asking Hermes for usage.
 
-## Instalar
+## Install
+
+From a clone (development):
 
 ```bash
+git clone https://github.com/Grekto-dev/hermes-usage-meters ~/hermes-usage-meters
 ln -s ~/hermes-usage-meters ~/.hermes/plugins/usage-meters
 hermes plugins enable usage-meters
 ```
 
-No app: Hermes Market → Plugins → ⋯ → **Reload local plugins**, e ligue **Usage meters** (a metade desktop é opt-in).
+Then, in the desktop app: **Hermes Market → Plugins → ⋯ → Reload local plugins**, and switch **Usage meters** on (the desktop half is opt-in).
 
-## Testes
+Requires Hermes `>=1.0.3`.
+
+## Tests
 
 ```bash
 HERMES_HOME=$HOME/.hermes ~/.hermes/tools/python-3.14.9*/bin/python3 -I tests/test_plugin_api.py
-HERMES_HOME=$HOME/.hermes ~/.hermes/tools/python-3.14.9*/bin/python3 -I tests/live_backend.py   # usa suas contas de verdade
+# against your real accounts (prints percentages only):
+HERMES_HOME=$HOME/.hermes ~/.hermes/tools/python-3.14.9*/bin/python3 -I tests/live_backend.py
+hermes plugins validate .
 ```
 
-## Licença
+## Layout
 
-GPL-3.0-or-later.
+```
+plugin.yaml              manifest
+__init__.py              no-op register() (no tools or hooks)
+dashboard/plugin_api.py  backend: /api/plugins/usage-meters/{usage,refresh}
+desktop/plugin.js        status-bar rings, tooltip and panel (plugin SDK only)
+```
+
+## Languages
+
+The UI follows the app language: English, Portuguese (`pt`, `pt-BR`) and Spanish are bundled.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

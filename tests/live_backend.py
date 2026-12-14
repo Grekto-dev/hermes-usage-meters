@@ -1,6 +1,6 @@
-"""Roda o backend de verdade (sem mock) com o Python do Hermes e imprime só números.
+"""Runs the backend for real (no mocks) with Hermes's Python and prints numbers only.
 
-Uso: python tests/live_backend.py   (via launcher com hermes_bootstrap)
+Usage: python tests/live_backend.py   (needs hermes_bootstrap; uses your real accounts)
 """
 import importlib.util
 import json
@@ -17,7 +17,7 @@ api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
 
 first = api.all_views()
-print("primeira chamada:", [(p["id"], p["status"]) for p in first["providers"]])
+print("first call:", [(p["id"], p["status"]) for p in first["providers"]])
 deadline = time.time() + 60
 while time.time() < deadline:
     views = api.all_views()["providers"]
@@ -30,4 +30,4 @@ for v in views:
         print(f"   {w['kind']:13} {w['label']:14} used={w['used_percent']}% resets_at={w['resets_at']} scope={w['scope']}")
 t0 = time.time()
 api.all_views()
-print("chamada em cache: %.4fs" % (time.time() - t0))
+print("cached call: %.4fs" % (time.time() - t0))

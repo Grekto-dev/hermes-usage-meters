@@ -1,16 +1,16 @@
 /**
  * usage-meters — desktop half.
  *
- * Três medidores (Anthropic, OpenAI, Google) na barra de status. Cada um é um anel
- * de progresso com o percentual da janela de 5 h; passar o mouse mostra o
- * tooltip (quanto foi usado e quando redefine) e clicar abre o painel com todas as
- * janelas (5 h, semanal, por modelo), cada uma com sua barra.
+ * Three meters (Anthropic, OpenAI, Google) in the status bar. Each is a double progress
+ * ring: the outer ring is the 5-hour window, the inner (darker) ring is the weekly
+ * window. Hovering shows a tooltip (how much was used and when it resets); clicking
+ * opens a panel with every window (5 h, weekly, per model), each with its own bar.
  *
- * Os dados vêm do backend Python do próprio pacote (`dashboard/plugin_api.py`,
- * `ctx.rest('/usage')`). Nenhuma credencial passa por aqui.
+ * Data comes from the package's own Python backend (`dashboard/plugin_api.py`,
+ * `ctx.rest('/usage')`). No credential ever reaches this file.
  *
- * Plain ESM carregado sem compilar: UI com jsx(), sem sintaxe JSX. Só resolvem
- * `@hermes/plugin-sdk`, `react` e `react/jsx-runtime`.
+ * Plain ESM loaded uncompiled: UI is built with jsx() calls, not JSX syntax. Only
+ * `@hermes/plugin-sdk`, `react` and `react/jsx-runtime` resolve.
  */
 import {
   cn, icons, Popover, PopoverContent, PopoverTrigger, STATUSBAR_AREAS, Tip, useI18n, usePluginI18n, useQuery
@@ -18,9 +18,9 @@ import {
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'usage-meters'
-/** Início do cluster direito: fica à esquerda dos readouts do chat. */
+/** Start of the right cluster: sits left of the chat readouts. */
 const ORDER = { anthropic: 1, openai: 2, google: 3 }
-/** Altura da barra de status com os anéis duplos (o padrão do app é 1.25rem). */
+/** Status-bar height with the double rings (the app default is 1.25rem). */
 const BAR_HEIGHT = '1.75rem'
 const RING_SIZE = 24
 const POLL_MS = 60_000
@@ -87,9 +87,9 @@ const ES = {
   noData: 'Sin datos'
 }
 
-// ── helpers puros (exportados para teste) ────────────────────────────────────
+// ── pure helpers (exported for tests) ────────────────────────────────────────
 
-/** 'none' | 'ok' | 'warn' | 'crit' conforme o percentual usado. */
+/** 'none' | 'ok' | 'warn' | 'crit' according to the used percentage. */
 export function levelFor(percent) {
   if (percent == null) return 'none'
   if (percent >= CRIT_AT) return 'crit'
@@ -97,14 +97,14 @@ export function levelFor(percent) {
   return 'ok'
 }
 
-/** Cor de cada provedor no anel de fora (janela de 5 h). */
+/** Each provider's colour on the outer ring (5-hour window). */
 export const PROVIDER_COLOR = {
   anthropic: '#DF735C',
   google: '#4285F4',
   openai: '#C4C7CC'
 }
 
-/** Versão mais escura do anel de dentro (uso semanal). */
+/** Darker variant for the inner ring (weekly usage). */
 export const PROVIDER_COLOR_DARK = {
   anthropic: '#A8503D',
   google: '#2B5DB5',
@@ -114,8 +114,8 @@ export const PROVIDER_COLOR_DARK = {
 const CRIT_COLOR = 'var(--ui-red, #E5484D)'
 const CRIT_COLOR_DARK = 'color-mix(in srgb, var(--ui-red, #E5484D) 68%, black)'
 
-/** Cor do progresso: a do provedor; vermelho a partir de 90% para o alerta não passar batido.
- *  `dark` = anel de dentro (semanal). */
+/** Progress colour: the provider's own; red from 90% so the warning cannot be missed.
+ *  `dark` = inner ring (weekly). */
 export function colorFor(id, percent, dark = false) {
   if (levelFor(percent) === 'crit') return dark ? CRIT_COLOR_DARK : CRIT_COLOR
   const table = dark ? PROVIDER_COLOR_DARK : PROVIDER_COLOR
@@ -130,7 +130,7 @@ export function primaryWindow(provider) {
   return windowByKey(provider, provider?.primary)
 }
 
-/** Janela do anel de dentro: a semanal da mesma conta/grupo do anel de fora (mais gasta, se houver várias). */
+/** Inner-ring window: the weekly one of the same account/group as the outer ring (the most used, if several). */
 export function weeklyWindow(provider) {
   const primary = primaryWindow(provider)
   if (!primary || primary.kind !== 'five_hour') return null
@@ -148,7 +148,7 @@ function sameDay(a, b) {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
 }
 
-/** `Redefine às 19:40` (hoje) ou `Reinicia 21 de dez., 7:00` (outro dia). '' sem horário. */
+/** `Resets at 7:40 PM` (today) or `Resets Dec 21, 7:00 AM` (another day). '' without a time. */
 export function formatReset(epochSeconds, locale, t, now = new Date()) {
   if (!epochSeconds) return ''
   const when = new Date(epochSeconds * 1000)
@@ -161,7 +161,7 @@ export function formatReset(epochSeconds, locale, t, now = new Date()) {
   return t('resetsOn', day)
 }
 
-/** Nome exibido de uma janela: "Limite de 5 horas", "Semanal · Opus", "Gemini · Semanal". */
+/** Display name of a window: "5-hour limit", "Weekly · Opus", "Gemini · Weekly". */
 export function windowLabel(w, t) {
   const base =
     w.kind === 'five_hour' ? t('fiveHour')
@@ -171,7 +171,7 @@ export function windowLabel(w, t) {
   return w.group ? `${w.group} · ${base}` : base
 }
 
-// ── interface ────────────────────────────────────────────────────────────────
+// ── UI ───────────────────────────────────────────────────────────────────────
 
 function useUsage(ctx) {
   return useQuery({
@@ -209,7 +209,7 @@ function Arc({ center, radius, stroke, percent, color }) {
   ]
 }
 
-/** Anel de fora = janela de 5 h; anel de dentro = semanal (mais escuro). */
+/** Outer ring = 5-hour window; inner ring = weekly (darker). */
 function Ring({ percent, weeklyPercent, id, size = RING_SIZE }) {
   const stroke = 2
   const center = size / 2
@@ -330,7 +330,7 @@ function Meter({ ctx, id }) {
   const usage = useUsage(ctx)
   const provider = usage.data?.providers?.find(p => p.id === id)
 
-  // Não logado / sem o CLI: o medidor some em vez de ocupar espaço com um "—".
+  // Not signed in / CLI missing: the meter disappears instead of showing a "—".
   if (!provider || provider.status === 'not_configured' || provider.status === 'unavailable') return null
 
   const primary = primaryWindow(provider)
@@ -383,8 +383,8 @@ export default {
   description: 'Plan usage limits for Anthropic, OpenAI and Google in the status bar.',
   register(ctx) {
     ctx.i18n.register({ en: EN, pt: PT, 'pt-BR': PT, es: ES })
-    // A barra de status do app tem altura fixa (h-5); com dois anéis ela precisa de mais.
-    // O estilo some junto com o plugin (onDispose).
+    // The app's status bar has a fixed height (h-5); two rings need more room.
+    // The style is removed together with the plugin (onDispose).
     const style = document.createElement('style')
     style.textContent = `footer[data-slot='statusbar'] { height: ${BAR_HEIGHT}; }`
     document.head.append(style)

@@ -1,6 +1,6 @@
-"""Testes do backend (stdlib unittest, sem rede).
+"""Backend tests (stdlib unittest, no network).
 
-Rodar com o Python do Hermes (traz fastapi/httpx):
+Run with Hermes's own Python (it ships fastapi/httpx):
     HERMES_HOME=$HOME/.hermes ~/.hermes/tools/python-3.14.9+*/bin/python3 -I tests/test_plugin_api.py
 """
 import importlib.util
@@ -72,7 +72,7 @@ class Normalize(unittest.TestCase):
         entry = api.snapshot_to_entry("anthropic", snap)
         self.assertEqual([w["kind"] for w in entry["windows"]], ["five_hour", "weekly", "weekly_model"])
         self.assertEqual(entry["windows"][2]["label"], "Opus")
-        self.assertEqual(entry["primary"], entry["windows"][0]["key"])  # só conta escopo "account"
+        self.assertEqual(entry["primary"], entry["windows"][0]["key"])  # only account-scoped windows count
 
     def test_codex_plan(self):
         entry = api.snapshot_to_entry(
@@ -119,11 +119,11 @@ class Cache(unittest.TestCase):
         self.assertEqual(view["status"], "ok")
         for _ in range(5):
             api.provider_view("google")
-        self.assertEqual(self.calls["n"], 1)  # TTL de 300 s: sem novas chamadas
+        self.assertEqual(self.calls["n"], 1)  # 300 s TTL: no further calls
 
     def test_force_is_rate_limited(self):
         self._wait()
-        api.provider_view("google", force=True)  # logo após buscar: ignorado
+        api.provider_view("google", force=True)  # right after a fetch: ignored
         time.sleep(0.1)
         self.assertEqual(self.calls["n"], 1)
 
@@ -131,13 +131,48 @@ class Cache(unittest.TestCase):
         self._wait()
         api.FETCHERS["google"] = lambda: api._entry("google", "error", message="boom")
         slot = api._slot(api._current_home(), "google")
-        slot.data["checked_at"] = 0  # força expirar
+        slot.data["checked_at"] = 0  # force expiry
         api.provider_view("google")
         deadline = time.time() + 5
         while time.time() < deadline and not slot.data.get("stale"):
             time.sleep(0.02)
         self.assertTrue(slot.data["stale"])
         self.assertEqual(slot.data["status"], "ok")
+
+
+class SecretScope(unittest.TestCase):
+    """Multiplexed gateway: the background thread must install the profile scope itself."""
+
+    def _run(self, multiplex, scope_installed):
+        from unittest import mock
+
+        import agent.secret_scope as ss
+
+        with mock.patch.object(ss, "is_multiplex_active", return_value=multiplex), \
+                mock.patch.object(ss, "current_secret_scope", return_value={} if scope_installed else None), \
+                mock.patch.object(ss, "build_profile_secret_scope", return_value={"K": "v"}) as build, \
+                mock.patch.object(ss, "set_secret_scope", return_value=mock.Mock()) as set_scope, \
+                mock.patch.object(ss, "reset_secret_scope") as reset:
+            with api._secret_scope("/tmp/home"):
+                pass
+        return build, set_scope, reset
+
+    def test_enters_and_resets_scope_when_multiplexed(self):
+        build, set_scope, reset = self._run(multiplex=True, scope_installed=False)
+        build.assert_called_once()
+        set_scope.assert_called_once()
+        reset.assert_called_once()
+
+    def test_noop_without_multiplex(self):
+        build, set_scope, reset = self._run(multiplex=False, scope_installed=False)
+        build.assert_not_called()
+        set_scope.assert_not_called()
+        reset.assert_not_called()
+
+    def test_noop_when_scope_already_installed(self):
+        build, set_scope, _ = self._run(multiplex=True, scope_installed=True)
+        build.assert_not_called()
+        set_scope.assert_not_called()
 
 
 if __name__ == "__main__":

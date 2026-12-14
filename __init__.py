@@ -1,10 +1,10 @@
-"""usage-meters — medidores de uso na barra de status do Hermes Desktop.
+"""usage-meters: plan usage meters in the Hermes Desktop status bar.
 
-Este pacote não registra ferramentas nem hooks: a coleta fica em
-``dashboard/plugin_api.py`` (rotas em ``/api/plugins/usage-meters/``) e a
-interface em ``desktop/plugin.js``.
+This package registers no tools or hooks. Collection lives in
+``dashboard/plugin_api.py`` (routes under ``/api/plugins/usage-meters/``) and the UI in
+``desktop/plugin.js``.
 """
 
 
-def register(ctx) -> None:  # noqa: ARG001 - contrato do carregador de plugins
+def register(ctx) -> None:  # noqa: ARG001 - plugin loader contract
     return None

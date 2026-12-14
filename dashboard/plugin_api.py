@@ -1,16 +1,16 @@
-"""Backend do usage-meters, montado em /api/plugins/usage-meters/.
+"""Backend of usage-meters, mounted at /api/plugins/usage-meters/.
 
-Coleta os limites de uso do plano de três provedores e devolve um formato único:
+Collects the plan usage limits of three providers and returns one common shape:
 
-* Anthropic e OpenAI (Codex): usa ``agent.account_usage.fetch_account_usage``, o mesmo
-  caminho do ``/usage`` e do ``hermes usage``. As credenciais são resolvidas pelo próprio
-  Hermes; este módulo nunca lê, copia nem registra token ou cookie.
-* Google: roda o CLI oficial em modo headless (``agy -p "/usage" --output-format json``),
-  como a Google permite para uso do Antigravity em outras ferramentas. Sem API interna,
-  sem alterar o binário, sem pool de contas.
+* Anthropic and OpenAI (Codex): uses ``agent.account_usage.fetch_account_usage``, the same
+  path as ``/usage`` and ``hermes usage``. Credentials are resolved by Hermes itself; this
+  module never reads, copies or logs a token or a cookie.
+* Google: runs the official CLI in headless mode (``agy -p "/usage" --output-format json``),
+  the way Google allows Antigravity to be used from other tools. No internal API, no
+  modified binary, no account pooling.
 
-Nada é persistido em disco. Cada provedor tem um cache em memória com atualização em
-segundo plano (devolve o último valor na hora e renova depois do TTL).
+Nothing is persisted to disk. Each provider has an in-memory cache refreshed in the
+background (the last value is returned immediately and renewed once its TTL expires).
 """
 
 from __future__ import annotations
@@ -35,18 +35,18 @@ log = logging.getLogger("usage_meters")
 
 PLUGIN_ID = "usage-meters"
 
-# Anthropic/OpenAI são HTTP leves; o agy sobe um processo inteiro (~7 s, ~4 s de CPU),
-# então ele é consultado com bem menos frequência.
+# Anthropic/OpenAI are light HTTP calls; agy starts a whole process (~7 s, ~4 s of CPU),
+# so it is queried far less often.
 TTL_S = {"anthropic": 90.0, "openai": 90.0, "google": 300.0}
-RETRY_TTL_S = 45.0          # após erro / não configurado
-MIN_FORCE_INTERVAL_S = 15.0  # "atualizar" manual repetido não bate no provedor de novo
+RETRY_TTL_S = 45.0           # after an error / not configured
+MIN_FORCE_INTERVAL_S = 15.0  # repeated manual "refresh" does not hit the provider again
 AGY_TIMEOUT_S = 45.0
 
 PROVIDER_ORDER = ("anthropic", "openai", "google")
 PROVIDER_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI", "google": "Google"}
 
 
-# ── formato comum ────────────────────────────────────────────────────────────
+# ── common shape ─────────────────────────────────────────────────────────────
 
 def _window(
     key: str, kind: str, label: str, used_percent: Optional[float], resets_at: Optional[float],
@@ -60,7 +60,7 @@ def _window(
 
 
 def _pick_primary(windows: list[dict[str, Any]]) -> Optional[str]:
-    """Janela que o anel da barra mostra: a de 5 h mais gasta; sem ela, a mais gasta."""
+    """The window the status-bar ring shows: the most used 5 h one; without it, the most used."""
     usable = [w for w in windows if w["used_percent"] is not None and w["scope"] == "account"]
     if not usable:
         return None
@@ -107,10 +107,10 @@ def _parse_iso(value: Any) -> Optional[float]:
         return None
 
 
-# ── Anthropic / OpenAI (via Hermes) ──────────────────────────────────────────
+# ── Anthropic / OpenAI (through Hermes) ──────────────────────────────────────
 
 def snapshot_to_entry(pid: str, snapshot: Any) -> dict[str, Any]:
-    """Converte um ``AccountUsageSnapshot`` do Hermes no formato do plugin."""
+    """Convert a Hermes ``AccountUsageSnapshot`` into the plugin's shape."""
     if snapshot.unavailable_reason:
         return _entry(pid, "unavailable", message=str(snapshot.unavailable_reason))
     windows: list[dict[str, Any]] = []
@@ -129,20 +129,28 @@ def snapshot_to_entry(pid: str, snapshot: Any) -> dict[str, Any]:
     return _entry(pid, "ok", windows=windows, plan=snapshot.plan)
 
 
+def _not_signed_in_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = []
+    try:
+        from agent.account_usage import NoCodexUsageCredential
+
+        types.append(NoCodexUsageCredential)
+    except Exception:
+        pass
+    try:
+        from hermes_cli.auth_constants import AuthError
+
+        types.append(AuthError)
+    except Exception:
+        pass
+    return tuple(types)
+
+
 def _fetch_via_hermes(pid: str, hermes_slug: str) -> dict[str, Any]:
     try:
         from agent.account_usage import describe_fetch_error, fetch_account_usage
-    except Exception:  # Hermes sem esse módulo (versão antiga)
+    except Exception:  # a Hermes without this module (older version)
         return _entry(pid, "error", message="this Hermes version has no account usage API")
-
-    not_signed_in: tuple[type[BaseException], ...] = ()
-    try:
-        from agent.account_usage import NoCodexUsageCredential
-        from hermes_cli.auth import AuthError
-
-        not_signed_in = (NoCodexUsageCredential, AuthError)
-    except Exception:
-        pass
 
     errors: list[BaseException] = []
     snapshot = fetch_account_usage(hermes_slug, on_error=errors.append)
@@ -150,7 +158,8 @@ def _fetch_via_hermes(pid: str, hermes_slug: str) -> dict[str, Any]:
         if not errors:
             return _entry(pid, "not_configured")
         err = errors[0]
-        if not_signed_in and isinstance(err, not_signed_in):
+        signed_out = _not_signed_in_types()
+        if signed_out and isinstance(err, signed_out):
             return _entry(pid, "not_configured")
         return _entry(pid, "error", message=describe_fetch_error(err))
     return snapshot_to_entry(pid, snapshot)
@@ -164,7 +173,7 @@ def _fetch_openai() -> dict[str, Any]:
     return _fetch_via_hermes("openai", "openai-codex")
 
 
-# ── Google (agy headless) ────────────────────────────────────────────────────
+# ── Google (agy, headless) ───────────────────────────────────────────────────
 
 def _find_agy() -> Optional[str]:
     found = shutil.which("agy")
@@ -208,7 +217,7 @@ def _agy_window_kind(window: str, name: str) -> str:
 
 
 def parse_agy_usage(stdout: str) -> Optional[list[dict[str, Any]]]:
-    """Lê a saída de ``agy -p "/usage" --output-format json``. ``None`` = formato desconhecido."""
+    """Parse the output of ``agy -p "/usage" --output-format json``. ``None`` = unknown format."""
     payload: Optional[dict[str, Any]] = None
     for line in reversed([ln for ln in stdout.splitlines() if ln.strip().startswith("{")]):
         try:
@@ -237,7 +246,7 @@ def parse_agy_usage(stdout: str) -> Optional[list[dict[str, Any]]]:
                 ))
         return windows or None
 
-    # Plano B: o texto em TSV (grupo \t janela \t NN% \t reset).
+    # Fallback: the TSV text (group \t window \t NN% \t reset).
     response = payload.get("response")
     if isinstance(response, str):
         for line in response.splitlines():
@@ -288,7 +297,7 @@ FETCHERS: dict[str, Callable[[], dict[str, Any]]] = {
 }
 
 
-# ── cache com renovação em segundo plano ─────────────────────────────────────
+# ── cache with background refresh ────────────────────────────────────────────
 
 class _Slot:
     def __init__(self) -> None:
@@ -297,7 +306,7 @@ class _Slot:
         self.lock = threading.Lock()
 
 
-# Um slot por (home do Hermes, provedor): perfis diferentes podem ter contas diferentes.
+# One slot per (Hermes home, provider): different profiles may use different accounts.
 _SLOTS: dict[tuple[str, str], _Slot] = {}
 _SLOTS_LOCK = threading.Lock()
 
@@ -318,30 +327,34 @@ def _slot(home: str, pid: str) -> _Slot:
 
 @contextmanager
 def _secret_scope(home: str):
-    """Entra no escopo de credenciais do perfil quando o gateway é multiplexado.
+    """Install the profile's credential scope when the gateway is multiplexed.
 
-    Num gateway multiplexado, ler credencial fora de um escopo levanta ``UnscopedSecretError``
-    (a thread de segundo plano não herda o escopo da requisição). Sem multiplexação, ou com um
-    escopo já instalado, não faz nada.
+    On a multiplexed gateway, resolving a credential outside a scope raises
+    ``UnscopedSecretError``, and a background thread does not inherit the request's scope.
+    Uses only the public ``agent.secret_scope`` API. Does nothing without multiplexing or
+    when a scope is already installed.
     """
-    scope = None
+    token = None
     try:
-        from agent.secret_scope import current_secret_scope, is_multiplex_active
-
+        from agent.secret_scope import (
+            build_profile_secret_scope, current_secret_scope, is_multiplex_active, set_secret_scope,
+        )
 
         if is_multiplex_active() and current_secret_scope() is None:
-            from gateway.run import _profile_runtime_scope
-
-            scope = _profile_runtime_scope(Path(home))
+            secrets = build_profile_secret_scope(Path(home))
+            token = set_secret_scope(secrets, profile_home=home)
     except Exception as exc:
-        log.warning("secret scope unavailable: %s", type(exc).__name__)
-        scope = None
-    if scope is None:
+        log.warning("profile secret scope unavailable: %s", type(exc).__name__)
+    try:
         yield
-        return
-    log.info("usage fetch under profile scope %s", home)
-    with scope:
-        yield
+    finally:
+        if token is not None:
+            try:
+                from agent.secret_scope import reset_secret_scope
+
+                reset_secret_scope(token)
+            except Exception as exc:
+                log.warning("profile secret scope reset failed: %s", type(exc).__name__)
 
 
 def _ttl(pid: str, data: dict[str, Any]) -> float:
@@ -353,11 +366,11 @@ def _refresh(home: str, pid: str) -> None:
     try:
         with _secret_scope(home):
             result = FETCHERS[pid]()
-    except Exception as exc:  # fail-open: nunca derruba o gateway
+    except Exception as exc:  # fail-open: never takes the gateway down
         log.warning("usage fetch failed for %s: %s", pid, type(exc).__name__)
         result = _entry(pid, "error", message=type(exc).__name__)
     with slot.lock:
-        # Falha transitória não apaga o último valor bom (fica marcado como antigo).
+        # A transient failure does not erase the last good value (it is marked stale).
         if result["status"] == "error" and slot.data and slot.data["status"] == "ok":
             slot.data = {**slot.data, "stale": True, "message": result["message"]}
             slot.data["checked_at"] = time.time()
@@ -373,7 +386,7 @@ def _kick(home: str, pid: str) -> None:
         if slot.refreshing:
             return
         slot.refreshing = True
-    # copy_context: leva para a thread o escopo de perfil/credenciais da requisição.
+    # copy_context: carries the request's profile/credential scope into the thread.
     ctx = contextvars.copy_context()
     threading.Thread(
         target=ctx.run, args=(_refresh, home, pid), name=f"usage-meters-{pid}", daemon=True,
@@ -412,4 +425,3 @@ def get_usage() -> dict[str, Any]:
 @router.post("/refresh")
 def post_refresh() -> dict[str, Any]:
     return all_views(force=True)
-
