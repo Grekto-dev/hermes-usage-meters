@@ -1,0 +1,7 @@
+name: hermes-usage-meters
+label: Usage meters
+version: "0.1.0"
+description: Medidores de limite de uso (5 h / semanal) de Anthropic, OpenAI e Google na barra de status do Hermes Desktop.
+author: Pedro
+license: GPL-3.0-or-later
+kind: standalone
