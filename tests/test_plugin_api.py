@@ -99,7 +99,7 @@ class Cache(unittest.TestCase):
 
         self._orig = api.FETCHERS["google"]
         api.FETCHERS["google"] = fake
-        api._SLOTS["google"] = api._Slot()
+        api._SLOTS.clear()
 
     def tearDown(self):
         api.FETCHERS["google"] = self._orig
@@ -130,7 +130,7 @@ class Cache(unittest.TestCase):
     def test_error_keeps_last_good_value(self):
         self._wait()
         api.FETCHERS["google"] = lambda: api._entry("google", "error", message="boom")
-        slot = api._SLOTS["google"]
+        slot = api._slot(api._current_home(), "google")
         slot.data["checked_at"] = 0  # força expirar
         api.provider_view("google")
         deadline = time.time() + 5

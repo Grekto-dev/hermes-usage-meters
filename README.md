@@ -1,4 +1,4 @@
-# hermes-usage-meters
+# usage-meters
 
 Medidores de limite de uso do plano na barra de status do Hermes Desktop: **Anthropic**, **OpenAI** (Codex) e **Google** (Antigravity).
 
@@ -23,8 +23,8 @@ Anthropic e OpenAI: no máximo uma consulta a cada 90 s. Google: a cada 5 min (o
 ## Instalar
 
 ```bash
-ln -s ~/hermes-usage-meters ~/.hermes/plugins/hermes-usage-meters
-hermes plugins enable hermes-usage-meters
+ln -s ~/hermes-usage-meters ~/.hermes/plugins/usage-meters
+hermes plugins enable usage-meters
 ```
 
 No app: Hermes Market → Plugins → ⋯ → **Reload local plugins**, e ligue **Usage meters** (a metade desktop é opt-in).

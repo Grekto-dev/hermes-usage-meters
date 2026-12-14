@@ -1,4 +1,4 @@
-"""Backend do hermes-usage-meters, montado em /api/plugins/hermes-usage-meters/.
+"""Backend do usage-meters, montado em /api/plugins/usage-meters/.
 
 Coleta os limites de uso do plano de três provedores e devolve um formato único:
 
@@ -15,6 +15,7 @@ segundo plano (devolve o último valor na hora e renova depois do TTL).
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -29,9 +31,9 @@ from typing import Any, Callable, Optional
 from fastapi import APIRouter
 
 router = APIRouter()
-log = logging.getLogger("hermes_usage_meters")
+log = logging.getLogger("usage_meters")
 
-PLUGIN_ID = "hermes-usage-meters"
+PLUGIN_ID = "usage-meters"
 
 # Anthropic/OpenAI são HTTP leves; o agy sobe um processo inteiro (~7 s, ~4 s de CPU),
 # então ele é consultado com bem menos frequência.
@@ -295,17 +297,62 @@ class _Slot:
         self.lock = threading.Lock()
 
 
-_SLOTS: dict[str, _Slot] = {pid: _Slot() for pid in PROVIDER_ORDER}
+# Um slot por (home do Hermes, provedor): perfis diferentes podem ter contas diferentes.
+_SLOTS: dict[tuple[str, str], _Slot] = {}
+_SLOTS_LOCK = threading.Lock()
+
+
+def _current_home() -> str:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return str(get_hermes_home())
+    except Exception:
+        return str(Path.home() / ".hermes")
+
+
+def _slot(home: str, pid: str) -> _Slot:
+    with _SLOTS_LOCK:
+        return _SLOTS.setdefault((home, pid), _Slot())
+
+
+@contextmanager
+def _secret_scope(home: str):
+    """Entra no escopo de credenciais do perfil quando o gateway é multiplexado.
+
+    Num gateway multiplexado, ler credencial fora de um escopo levanta ``UnscopedSecretError``
+    (a thread de segundo plano não herda o escopo da requisição). Sem multiplexação, ou com um
+    escopo já instalado, não faz nada.
+    """
+    scope = None
+    try:
+        from agent.secret_scope import current_secret_scope, is_multiplex_active
+
+
+        if is_multiplex_active() and current_secret_scope() is None:
+            from gateway.run import _profile_runtime_scope
+
+            scope = _profile_runtime_scope(Path(home))
+    except Exception as exc:
+        log.warning("secret scope unavailable: %s", type(exc).__name__)
+        scope = None
+    if scope is None:
+        yield
+        return
+    log.info("usage fetch under profile scope %s", home)
+    with scope:
+        yield
 
 
 def _ttl(pid: str, data: dict[str, Any]) -> float:
     return TTL_S[pid] if data["status"] == "ok" else RETRY_TTL_S
 
 
-def _refresh(pid: str) -> None:
-    slot = _SLOTS[pid]
+def _refresh(home: str, pid: str) -> None:
+    slot = _slot(home, pid)
     try:
-        result = FETCHERS[pid]()
+        with _secret_scope(home):
+            result = FETCHERS[pid]()
     except Exception as exc:  # fail-open: nunca derruba o gateway
         log.warning("usage fetch failed for %s: %s", pid, type(exc).__name__)
         result = _entry(pid, "error", message=type(exc).__name__)
@@ -320,34 +367,41 @@ def _refresh(pid: str) -> None:
         slot.refreshing = False
 
 
-def _kick(pid: str) -> None:
-    slot = _SLOTS[pid]
+def _kick(home: str, pid: str) -> None:
+    slot = _slot(home, pid)
     with slot.lock:
         if slot.refreshing:
             return
         slot.refreshing = True
-    threading.Thread(target=_refresh, args=(pid,), name=f"usage-meters-{pid}", daemon=True).start()
+    # copy_context: leva para a thread o escopo de perfil/credenciais da requisição.
+    ctx = contextvars.copy_context()
+    threading.Thread(
+        target=ctx.run, args=(_refresh, home, pid), name=f"usage-meters-{pid}", daemon=True,
+    ).start()
 
 
-def provider_view(pid: str, *, force: bool = False) -> dict[str, Any]:
-    slot = _SLOTS[pid]
+def provider_view(pid: str, *, force: bool = False, home: Optional[str] = None) -> dict[str, Any]:
+    home = home or _current_home()
+    slot = _slot(home, pid)
     with slot.lock:
         data = slot.data
         refreshing = slot.refreshing
     now = time.time()
     if data is None:
         if not refreshing:
-            _kick(pid)
+            _kick(home, pid)
         return {"id": pid, "label": PROVIDER_LABELS[pid], "status": "loading", "plan": None,
                 "message": None, "windows": [], "primary": None, "fetched_at": None}
     age = now - data.get("checked_at", data["fetched_at"])
     if (force and age >= MIN_FORCE_INTERVAL_S) or age >= _ttl(pid, data):
-        _kick(pid)
+        _kick(home, pid)
     return {**data, "refreshing": refreshing}
 
 
 def all_views(*, force: bool = False) -> dict[str, Any]:
-    return {"providers": [provider_view(pid, force=force) for pid in PROVIDER_ORDER], "server_time": time.time()}
+    home = _current_home()
+    return {"providers": [provider_view(pid, force=force, home=home) for pid in PROVIDER_ORDER],
+            "server_time": time.time()}
 
 
 @router.get("/usage")
@@ -358,3 +412,4 @@ def get_usage() -> dict[str, Any]:
 @router.post("/refresh")
 def post_refresh() -> dict[str, Any]:
     return all_views(force=True)
+

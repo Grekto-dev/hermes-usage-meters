@@ -1,5 +1,5 @@
 /**
- * hermes-usage-meters — desktop half.
+ * usage-meters — desktop half.
  *
  * Três medidores (Anthropic, OpenAI, Google) na barra de status. Cada um é um anel
  * de progresso com o percentual da janela de 5 h; passar o mouse mostra o
@@ -17,7 +17,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
-const ID = 'hermes-usage-meters'
+const ID = 'usage-meters'
 /** Início do cluster direito: fica à esquerda dos readouts do chat. */
 const ORDER = { anthropic: 1, openai: 2, google: 3 }
 const POLL_MS = 60_000
@@ -86,7 +86,7 @@ const ES = {
 
 // ── helpers puros (exportados para teste) ────────────────────────────────────
 
-/** 'ok' | 'warn' | 'crit' conforme o percentual usado. */
+/** 'none' | 'ok' | 'warn' | 'crit' conforme o percentual usado. */
 export function levelFor(percent) {
   if (percent == null) return 'none'
   if (percent >= CRIT_AT) return 'crit'
@@ -94,11 +94,17 @@ export function levelFor(percent) {
   return 'ok'
 }
 
-const LEVEL_COLOR = {
-  ok: 'var(--ui-accent)',
-  warn: 'var(--ui-yellow, var(--ui-status-warning))',
-  crit: 'var(--ui-red)',
-  none: 'var(--ui-text-quaternary)'
+/** Cor de cada provedor: Anthropic #DF735C, Google azul, OpenAI cinza-claro. */
+export const PROVIDER_COLOR = {
+  anthropic: '#DF735C',
+  google: '#4285F4',
+  openai: '#C4C7CC'
+}
+
+/** Cor do progresso: a do provedor; vermelho do tema a partir de 90% para o alerta não passar batido. */
+export function colorFor(id, percent) {
+  if (levelFor(percent) === 'crit') return 'var(--ui-red, #E5484D)'
+  return PROVIDER_COLOR[id] ?? 'var(--ui-accent)'
 }
 
 export function windowByKey(provider, key) {
@@ -167,7 +173,7 @@ function Ring({ percent, id, size = 18 }) {
   const radius = (size - stroke) / 2
   const circumference = 2 * Math.PI * radius
   const fraction = percent == null ? 0 : Math.min(1, Math.max(0, percent / 100))
-  const color = LEVEL_COLOR[levelFor(percent)]
+  const color = colorFor(id, percent)
   const center = size / 2
   return jsxs('svg', {
     width: size, height: size, viewBox: `0 0 ${size} ${size}`, 'aria-hidden': true, className: 'shrink-0',
@@ -189,8 +195,7 @@ function Ring({ percent, id, size = 18 }) {
   })
 }
 
-function Bar({ percent }) {
-  const level = levelFor(percent)
+function Bar({ percent, id }) {
   return jsx('div', {
     className: 'h-1 w-full overflow-hidden rounded-full',
     style: { background: 'var(--ui-stroke-secondary)' },
@@ -201,13 +206,13 @@ function Bar({ percent }) {
     children: jsx('div', {
       className: 'h-full rounded-full',
       style: {
-        width: `${percent ?? 0}%`, background: LEVEL_COLOR[level], transition: 'width 400ms ease, background 200ms ease'
+        width: `${percent ?? 0}%`, background: colorFor(id, percent), transition: 'width 400ms ease, background 200ms ease'
       }
     })
   })
 }
 
-function WindowRow({ w, locale, t }) {
+function WindowRow({ w, id, locale, t }) {
   const percent = roundPercent(w.used_percent)
   const reset = formatReset(w.resets_at, locale, t)
   return jsxs('div', {
@@ -221,7 +226,7 @@ function WindowRow({ w, locale, t }) {
           jsx('span', { className: 'tabular-nums text-(--ui-text-secondary)', children: percent == null ? '—' : t('used', percent) })
         ]
       }),
-      jsx(Bar, { percent: w.used_percent })
+      jsx(Bar, { percent: w.used_percent, id })
     ]
   })
 }
@@ -253,7 +258,7 @@ function Panel({ provider, locale, t, onRefresh, refreshing }) {
       }),
       provider.windows.length === 0
         ? jsx('div', { className: 'text-xs text-(--ui-text-tertiary)', children: provider.message || t('noData') })
-        : provider.windows.map(w => jsx(WindowRow, { w, locale, t }, w.key)),
+        : provider.windows.map(w => jsx(WindowRow, { w, id: provider.id, locale, t }, w.key)),
       (provider.stale || updated) && jsx('div', {
         className: 'text-[0.625rem] text-(--ui-text-quaternary)',
         children: [provider.stale ? t('stale') : null, updated ? t('updated', updated) : null].filter(Boolean).join(' · ')
