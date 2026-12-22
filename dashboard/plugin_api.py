@@ -3,11 +3,16 @@
 Collects the plan usage limits of three providers and returns one common shape:
 
 * Anthropic and OpenAI (Codex): uses ``agent.account_usage.fetch_account_usage``, the same
-  path as ``/usage`` and ``hermes usage``. Credentials are resolved by Hermes itself; this
-  module never reads, copies or logs a token or a cookie.
+  path as ``/usage`` and ``hermes usage``. Credentials are resolved and the request is made
+  by Hermes itself; this module never stores or logs a token or a cookie.
+  For Anthropic the response body is parsed here (see ``parse_anthropic_usage``): Hermes
+  scales ``utilization <= 1`` by 100, which turns 1 % used into 100 %.
 * Google: runs the official CLI in headless mode (``agy -p "/usage" --output-format json``),
   the way Google allows Antigravity to be used from other tools. No internal API, no
   modified binary, no account pooling.
+
+Rule for every provider: a failed or unreadable query is never shown as usage. What cannot
+be read is ``None`` ("—" in the UI), not 0 and not 100.
 
 Nothing is persisted to disk. Each provider has an in-memory cache refreshed in the
 background (the last value is returned immediately and renewed once its TTL expires).
@@ -18,6 +23,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -37,10 +43,17 @@ PLUGIN_ID = "usage-meters"
 
 # Anthropic/OpenAI are light HTTP calls; agy starts a whole process (~7 s, ~4 s of CPU),
 # so it is queried far less often.
-TTL_S = {"anthropic": 90.0, "openai": 90.0, "google": 300.0}
+# Anthropic's usage endpoint answers 429 readily, and it is shared with every other client
+# of the same account.
+TTL_S = {"anthropic": 180.0, "openai": 90.0, "google": 300.0}
 RETRY_TTL_S = 45.0           # after an error / not configured
 MIN_FORCE_INTERVAL_S = 15.0  # repeated manual "refresh" does not hit the provider again
 AGY_TIMEOUT_S = 45.0
+DEFAULT_BACKOFF_S = 300.0    # rate limited without a usable Retry-After
+MIN_BACKOFF_S = 120.0
+MAX_BACKOFF_S = 3600.0
+CREDENTIAL_GRACE_S = 1800.0  # a credential that vanishes briefly does not remove the meter
+OVERAGE_CEILING = 105.0      # above this a "percentage" is not a percentage
 
 PROVIDER_ORDER = ("anthropic", "openai", "google")
 PROVIDER_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI", "google": "Google"}
@@ -60,13 +73,17 @@ def _window(
 
 
 def _pick_primary(windows: list[dict[str, Any]]) -> Optional[str]:
-    """The window the status-bar ring shows: the most used 5 h one; without it, the most used."""
-    usable = [w for w in windows if w["used_percent"] is not None and w["scope"] == "account"]
-    if not usable:
-        return None
-    five = [w for w in usable if w["kind"] == "five_hour"]
-    pool = five or usable
-    return max(pool, key=lambda w: w["used_percent"])["key"]
+    """The window the status-bar ring shows: the most used 5 h one; without it, the most used.
+
+    An unreadable 5 h window stays primary (the ring shows "—") rather than being silently
+    replaced by the weekly figure.
+    """
+    account = [w for w in windows if w["scope"] == "account"]
+    five = [w for w in account if w["kind"] == "five_hour"]
+    known = [w for w in (five or account) if w["used_percent"] is not None]
+    if known:
+        return max(known, key=lambda w: w["used_percent"])["key"]
+    return five[0]["key"] if five else None
 
 
 def _entry(pid: str, status: str, *, windows: Optional[list[dict[str, Any]]] = None,
@@ -112,7 +129,11 @@ def _parse_iso(value: Any) -> Optional[float]:
 def snapshot_to_entry(pid: str, snapshot: Any) -> dict[str, Any]:
     """Convert a Hermes ``AccountUsageSnapshot`` into the plugin's shape."""
     if snapshot.unavailable_reason:
-        return _entry(pid, "unavailable", message=str(snapshot.unavailable_reason))
+        reason = str(snapshot.unavailable_reason)
+        # Hermes reports HTTP 429 as "unavailable"; it is a passing failure, not a missing plan.
+        if reason.startswith("Rate limited"):
+            return {**_entry(pid, "error", message=reason), "retry_after_s": DEFAULT_BACKOFF_S}
+        return _entry(pid, "unavailable", message=reason)
     windows: list[dict[str, Any]] = []
     for index, w in enumerate(snapshot.windows):
         scope = getattr(w, "scope", "account")
@@ -146,14 +167,10 @@ def _not_signed_in_types() -> tuple[type[BaseException], ...]:
     return tuple(types)
 
 
-def _fetch_via_hermes(pid: str, hermes_slug: str) -> dict[str, Any]:
-    try:
-        from agent.account_usage import describe_fetch_error, fetch_account_usage
-    except Exception:  # a Hermes without this module (older version)
-        return _entry(pid, "error", message="this Hermes version has no account usage API")
+def _from_hermes(pid: str, snapshot: Any, errors: list[BaseException]) -> dict[str, Any]:
+    """Entry for whatever ``fetch_account_usage`` returned (snapshot or nothing)."""
+    from agent.account_usage import describe_fetch_error
 
-    errors: list[BaseException] = []
-    snapshot = fetch_account_usage(hermes_slug, on_error=errors.append)
     if snapshot is None:
         if not errors:
             return _entry(pid, "not_configured")
@@ -165,8 +182,155 @@ def _fetch_via_hermes(pid: str, hermes_slug: str) -> dict[str, Any]:
     return snapshot_to_entry(pid, snapshot)
 
 
+def _fetch_via_hermes(pid: str, hermes_slug: str) -> dict[str, Any]:
+    try:
+        from agent.account_usage import fetch_account_usage
+    except Exception:  # a Hermes without this module (older version)
+        return _entry(pid, "error", message="this Hermes version has no account usage API")
+
+    errors: list[BaseException] = []
+    return _from_hermes(pid, fetch_account_usage(hermes_slug, on_error=errors.append), errors)
+
+
+# ── Anthropic ────────────────────────────────────────────────────────────────
+#
+# ``GET api/oauth/usage`` reports percentages on a 0-100 scale: ``utilization: 1.0`` is 1 %.
+# Never guess the scale from the size of a number.
+
+_ANTHROPIC_FLAT = (
+    ("five_hour", "five_hour", ""),
+    ("seven_day", "weekly", ""),
+    ("seven_day_opus", "weekly_model", "Opus"),
+    ("seven_day_sonnet", "weekly_model", "Sonnet"),
+)
+_ANTHROPIC_LABELS = {"five_hour": "Current session", "weekly": "Current week"}
+
+
+def _percent(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    if value < 0 or value > OVERAGE_CEILING:
+        return None
+    return min(100.0, float(value))
+
+
+def _limit_slot(item: dict[str, Any]) -> Optional[tuple[str, str]]:
+    kind = item.get("kind")
+    if kind == "session":
+        return "five_hour", ""
+    if kind == "weekly_all":
+        return "weekly", ""
+    if kind == "weekly_scoped":
+        scope = item.get("scope") or {}
+        name = (scope.get("model") or {}).get("display_name") or scope.get("surface")
+        return ("weekly_model", str(name)) if name else None
+    return None
+
+
+def parse_anthropic_usage(payload: Any) -> list[dict[str, Any]]:
+    """Windows from the usage response: ``limits[]`` plus the older flat fields.
+
+    Both describe the same windows. When they disagree, or a value is not a percentage, the
+    window is reported as unknown.
+    """
+    if not isinstance(payload, dict):
+        return []
+    seen: dict[tuple[str, str], tuple[list[Any], list[float]]] = {}
+
+    def add(slot: tuple[str, str], used: Any, resets_at: Any) -> None:
+        if used is None:
+            return
+        values, resets = seen.setdefault(slot, ([], []))
+        values.append(used)
+        when = _parse_iso(resets_at)
+        if when is not None:
+            resets.append(when)
+
+    limits = payload.get("limits")
+    for item in limits if isinstance(limits, list) else []:
+        if isinstance(item, dict) and (slot := _limit_slot(item)):
+            add(slot, item.get("percent"), item.get("resets_at"))
+    for field, kind, name in _ANTHROPIC_FLAT:
+        flat = payload.get(field)
+        if isinstance(flat, dict):
+            add((kind, name), flat.get("utilization"), flat.get("resets_at"))
+
+    windows = []
+    for (kind, name), (values, resets) in seen.items():
+        readings = [_percent(v) for v in values]
+        known = [r for r in readings if r is not None]
+        consistent = len(known) == len(readings) and max(known) - min(known) <= 2.0
+        windows.append(_window(
+            f"anthropic:{kind}:{name}", kind, _ANTHROPIC_LABELS.get(kind, name),
+            known[0] if consistent else None, resets[0] if resets else None,
+            scope="model" if kind == "weekly_model" else "account",
+        ))
+    return windows
+
+
+def anthropic_fallback_entry(snapshot: Any) -> dict[str, Any]:
+    """Used only if Hermes stops handing over the response: its 100 may really be 1."""
+    entry = snapshot_to_entry("anthropic", snapshot)
+    for window in entry["windows"]:
+        if window["used_percent"] == 100.0:
+            window["used_percent"] = None
+    entry["primary"] = _pick_primary(entry["windows"])
+    return entry
+
+
+def _retry_after(headers: Any) -> float:
+    try:
+        seconds = float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        return DEFAULT_BACKOFF_S
+    return seconds if seconds > 0 else DEFAULT_BACKOFF_S
+
+
 def _fetch_anthropic() -> dict[str, Any]:
-    return _fetch_via_hermes("anthropic", "anthropic")
+    """Hermes resolves, refreshes and calls; the plugin only keeps the response body.
+
+    ``_UsageAttempt`` is the per-fetch object Hermes passes the response through. It is a
+    private hook, so its absence falls back to the normalized snapshot.
+    """
+    try:
+        import httpx
+        from agent.account_usage import _UsageAttempt, fetch_account_usage
+    except Exception:
+        entry = _fetch_via_hermes("anthropic", "anthropic")
+        for window in entry["windows"]:
+            if window["used_percent"] == 100.0:
+                window["used_percent"] = None
+        entry["primary"] = _pick_primary(entry["windows"])
+        return entry
+
+    class KeepResponse(_UsageAttempt):
+        payload: Any = None
+        retry_after_s: Optional[float] = None
+
+        def anthropic_payload(self, token: str) -> dict:
+            try:
+                self.payload = super().anthropic_payload(token)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 429:
+                    self.retry_after_s = _retry_after(exc.response.headers)
+                raise
+            return self.payload
+
+    attempt = KeepResponse()
+    errors: list[BaseException] = []
+    snapshot = fetch_account_usage("anthropic", on_error=errors.append, _attempt=attempt)
+
+    if attempt.payload is not None:
+        windows = parse_anthropic_usage(attempt.payload)
+        if not windows:
+            return _entry("anthropic", "error", message="unrecognised usage response")
+        return _entry("anthropic", "ok", windows=windows)
+    if snapshot is not None and snapshot.windows:
+        return anthropic_fallback_entry(snapshot)
+    entry = _from_hermes("anthropic", snapshot, errors)
+    if attempt.retry_after_s is not None:
+        entry["retry_after_s"] = attempt.retry_after_s
+    return entry
 
 
 def _fetch_openai() -> dict[str, Any]:
@@ -237,12 +401,13 @@ def parse_agy_usage(stdout: str) -> Optional[list[dict[str, Any]]]:
             gname = _short_group(str(group.get("name", "")))
             for bucket in group.get("buckets") or []:
                 remaining = bucket.get("remaining_fraction")
-                if not isinstance(remaining, (int, float)):
+                if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
                     continue
                 kind = _agy_window_kind(str(bucket.get("window", "")), str(bucket.get("name", "")))
+                used = (1.0 - float(remaining)) * 100.0 if 0.0 <= remaining <= 1.0 else None
                 windows.append(_window(
                     f"google:{gname}:{bucket.get('id') or kind}", kind, gname,
-                    (1.0 - float(remaining)) * 100.0, _parse_iso(bucket.get("reset_time")), group=gname,
+                    used, _parse_iso(bucket.get("reset_time")), group=gname,
                 ))
         return windows or None
 
@@ -358,7 +523,18 @@ def _secret_scope(home: str):
 
 
 def _ttl(pid: str, data: dict[str, Any]) -> float:
-    return TTL_S[pid] if data["status"] == "ok" else RETRY_TTL_S
+    if data.get("retry_after_s") is not None:
+        return min(MAX_BACKOFF_S, max(MIN_BACKOFF_S, data["retry_after_s"]))
+    return TTL_S[pid] if data["status"] == "ok" and not data.get("stale") else RETRY_TTL_S
+
+
+def _expire(data: dict[str, Any], now: float) -> tuple[dict[str, Any], bool]:
+    """A figure from a window that has already reset says nothing about the current one."""
+    expired = [w for w in data["windows"] if w["resets_at"] is not None and w["resets_at"] <= now]
+    if not expired:
+        return data, False
+    windows = [{**w, "used_percent": None, "resets_at": None} if w in expired else w for w in data["windows"]]
+    return {**data, "windows": windows, "primary": _pick_primary(windows)}, True
 
 
 def _refresh(home: str, pid: str) -> None:
@@ -370,10 +546,15 @@ def _refresh(home: str, pid: str) -> None:
         log.warning("usage fetch failed for %s: %s", pid, type(exc).__name__)
         result = _entry(pid, "error", message=type(exc).__name__)
     with slot.lock:
-        # A transient failure does not erase the last good value (it is marked stale).
-        if result["status"] == "error" and slot.data and slot.data["status"] == "ok":
-            slot.data = {**slot.data, "stale": True, "message": result["message"]}
-            slot.data["checked_at"] = time.time()
+        # A passing failure does not erase the last good value (it is marked stale).
+        now = time.time()
+        previous = slot.data if slot.data and slot.data["status"] == "ok" else None
+        passing = result["status"] == "error" or (
+            previous is not None and result["status"] == "not_configured"
+            and now - previous["fetched_at"] < CREDENTIAL_GRACE_S)
+        if previous is not None and passing:
+            slot.data = {**previous, "stale": True, "message": result["message"],
+                         "checked_at": now, "retry_after_s": result.get("retry_after_s")}
         else:
             result["checked_at"] = result["fetched_at"]
             slot.data = result
@@ -406,9 +587,11 @@ def provider_view(pid: str, *, force: bool = False, home: Optional[str] = None) 
         return {"id": pid, "label": PROVIDER_LABELS[pid], "status": "loading", "plan": None,
                 "message": None, "windows": [], "primary": None, "fetched_at": None}
     age = now - data.get("checked_at", data["fetched_at"])
-    if (force and age >= MIN_FORCE_INTERVAL_S) or age >= _ttl(pid, data):
+    view, expired = _expire(data, now)
+    early = (force or expired) and data.get("retry_after_s") is None and age >= MIN_FORCE_INTERVAL_S
+    if early or age >= _ttl(pid, data):
         _kick(home, pid)
-    return {**data, "refreshing": refreshing}
+    return {**view, "refreshing": refreshing}
 
 
 def all_views(*, force: bool = False) -> dict[str, Any]:

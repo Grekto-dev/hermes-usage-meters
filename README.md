@@ -16,15 +16,27 @@ The number next to the ring is the 5-hour percentage. Hover for a tooltip (perce
 
 A meter hides itself when its provider is not connected (or `agy` is not installed).
 
+## A failed query is never shown as usage
+
+- A value that cannot be read shows as **—**, never as 0 % or 100 %.
+- After an error or a rate limit (HTTP 429) the last good value stays, dimmed and marked as old; `Retry-After` is honoured.
+- A value whose window has already reset is dropped.
+
 ## Where the data comes from
 
 | Provider | Source | Credential |
 |---|---|---|
-| Anthropic | `agent.account_usage.fetch_account_usage("anthropic")`, the same path as `/usage` and `hermes usage` | the OAuth account already connected in Hermes |
+| Anthropic | `agent.account_usage.fetch_account_usage("anthropic")`; the response body is parsed by the plugin | the OAuth account already connected in Hermes |
 | OpenAI | `fetch_account_usage("openai-codex")` | the Codex sign-in already done in Hermes |
 | Google | `agy -p "/usage" --output-format json` (official CLI, headless mode) | the sign-in of `agy` itself |
 
-The plugin never reads, copies, stores or logs a token or a cookie: credentials are resolved by Hermes (Anthropic, OpenAI) and by `agy` (Google). For Google it follows Google's rules for using Antigravity from other tools: only the headless `-p` CLI, no internal APIs, no modified binary, no account pooling. `agy -p "/usage"` opens no conversation and spends no tokens.
+The plugin never stores or logs a token or a cookie: credentials are resolved by Hermes (Anthropic, OpenAI) and by `agy` (Google), and the requests are made by them. For Google it follows Google's rules for using Antigravity from other tools: only the headless `-p` CLI, no internal APIs, no modified binary, no account pooling. `agy -p "/usage"` opens no conversation and spends no tokens.
+
+## Why the plugin parses Anthropic's response itself
+
+`GET api/oauth/usage` reports percentages from 0 to 100 (`"utilization": 1.0` is **1 %**). Hermes currently treats any value `<= 1` as a fraction and multiplies it by 100, so 1 % used reads as **100 %** ([hermes-agent#146280](https://github.com/NousResearch/hermes-agent/issues/146280)). The plugin takes the same response Hermes fetched and reads it without guessing the scale, from `limits[]` (which also carries per-model weekly limits) and the flat fields; if the two disagree, the window is shown as unknown. `/usage` and `hermes usage` are not affected by this plugin.
+
+To get that response it subclasses `agent.account_usage._UsageAttempt`, a **private** Hermes object the body passes through (the access token is a parameter of that method; the plugin only forwards it to Hermes). If a Hermes update removes it, the plugin falls back to Hermes's normalized numbers and shows an exact `100` as unknown.
 
 ## Disclosures
 
@@ -32,7 +44,7 @@ What you may want to know before installing:
 
 - **Network.** Through Hermes: the Anthropic OAuth usage endpoint and the ChatGPT/Codex usage endpoint. Through `agy`: whatever Google's CLI calls for `/usage`. The plugin makes no other network calls and sends no telemetry.
 - **Shell command.** It runs `agy -p "/usage" --output-format json` (about 7 s, ~4 s of CPU) in `~/.hermes/plugin-data/usage-meters/`. Nothing else is executed.
-- **Background work.** One short-lived thread per provider refreshes an in-memory cache: Anthropic and OpenAI at most every 90 s, Google every 5 min. The manual refresh button has a 15 s floor. Nothing is written to disk.
+- **Background work.** One short-lived thread per provider refreshes an in-memory cache: Anthropic at most every 3 min, OpenAI every 90 s, Google every 5 min. The manual refresh button has a 15 s floor. Nothing is written to disk.
 - **Status-bar height.** The desktop half injects one CSS rule that raises the app's status bar from `1.25rem` to `1.75rem` so the double rings fit. It is removed when the plugin is disabled. The SDK has no hook for the status-bar height yet.
 - **Multi-profile gateways.** In a multiplexed gateway, the background thread enters the profile's credential scope through the public `agent.secret_scope` API before asking Hermes for usage.
 
@@ -48,7 +60,7 @@ hermes plugins enable usage-meters
 
 Then, in the desktop app: **Hermes Market → Plugins → ⋯ → Reload local plugins**, and switch **Usage meters** on (the desktop half is opt-in).
 
-Requires Hermes `>=1.0.3`.
+Requires Hermes `>=1.0.3`. `hermes plugins validate` warns about the private import described above.
 
 ## Tests
 
@@ -66,6 +78,7 @@ plugin.yaml              manifest
 __init__.py              no-op register() (no tools or hooks)
 dashboard/plugin_api.py  backend: /api/plugins/usage-meters/{usage,refresh}
 desktop/plugin.js        status-bar rings, tooltip and panel (plugin SDK only)
+tests/fixtures/          real (trimmed) Anthropic response at 0.9 % used
 ```
 
 ## Languages

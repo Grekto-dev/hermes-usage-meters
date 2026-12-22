@@ -1,0 +1,17 @@
+{
+  "_comment": "GET api/oauth/usage, captured 2026-12-22 with 0.9% of the 5 h window used. Trimmed; no identity fields.",
+  "five_hour": {"utilization": 1.0, "utilization_precise": 0.9, "resets_at": "2026-12-22T22:10:00+00:00"},
+  "seven_day": {"utilization": 0.0, "utilization_precise": 0.0, "resets_at": "2026-12-28T10:00:00+00:00"},
+  "seven_day_opus": null,
+  "seven_day_sonnet": null,
+  "extra_usage": {"is_enabled": false, "monthly_limit": 4000, "used_credits": 0.0, "utilization": 0.0},
+  "limits": [
+    {"kind": "session", "group": "session", "percent": 1, "percent_precise": 0.9, "severity": "normal",
+     "resets_at": "2026-12-22T22:10:00+00:00", "scope": null, "is_active": true},
+    {"kind": "weekly_all", "group": "weekly", "percent": 0, "percent_precise": 0.0, "severity": "normal",
+     "resets_at": "2026-12-28T10:00:00+00:00", "scope": null, "is_active": false},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 0, "percent_precise": 0.0, "severity": "normal",
+     "resets_at": "2026-12-28T10:00:00+00:00", "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null},
+     "is_active": false}
+  ]
+}

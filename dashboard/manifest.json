@@ -2,7 +2,7 @@
   "name": "usage-meters",
   "label": "Usage meters",
   "description": "Plan usage limits for Anthropic, OpenAI and Google in the status bar",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "icon": "Gauge",
   "tab": { "hidden": true },
   "api": "plugin_api.py"

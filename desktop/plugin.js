@@ -236,7 +236,7 @@ function Bar({ percent, id, dark = false }) {
     role: 'progressbar',
     'aria-valuemin': 0,
     'aria-valuemax': 100,
-    'aria-valuenow': percent ?? 0,
+    'aria-valuenow': percent ?? undefined,
     children: jsx('div', {
       className: 'h-full rounded-full',
       style: {
@@ -295,7 +295,8 @@ function Panel({ provider, locale, t, onRefresh, refreshing }) {
         : provider.windows.map(w => jsx(WindowRow, { w, id: provider.id, locale, t }, w.key)),
       (provider.stale || updated) && jsx('div', {
         className: 'text-[0.625rem] text-(--ui-text-quaternary)',
-        children: [provider.stale ? t('stale') : null, updated ? t('updated', updated) : null].filter(Boolean).join(' · ')
+        children: [provider.stale ? t('stale') : null, provider.stale ? provider.message : null,
+          updated ? t('updated', updated) : null].filter(Boolean).join(' · ')
       })
     ]
   })
@@ -304,7 +305,7 @@ function Panel({ provider, locale, t, onRefresh, refreshing }) {
 function TipBody({ provider, locale, t }) {
   const primary = primaryWindow(provider)
   if (provider.status === 'loading') return jsx('div', { children: `${provider.label} · ${t('loading')}` })
-  if (!primary) {
+  if (!primary || primary.used_percent == null) {
     return jsx('div', { children: `${provider.label} · ${provider.message || t('unavailable')}` })
   }
   const what = primary.kind === 'weekly' ? t('tipWeekly') : t('tipFiveHour')
@@ -319,7 +320,8 @@ function TipBody({ provider, locale, t }) {
       weekly && jsx('div', {
         className: 'mt-1',
         children: t('tipUsed', roundPercent(weekly.used_percent), t('tipWeekly'))
-      })
+      }),
+      provider.stale && jsx('div', { className: 'opacity-70', children: t('stale') })
     ]
   })
 }
@@ -360,7 +362,7 @@ function Meter({ ctx, id }) {
             className: cn(
               'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
               'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
-              provider.status === 'error' && 'opacity-60'
+              (provider.status === 'error' || provider.stale) && 'opacity-60'
             ),
             children: [
               jsx(Ring, { percent, weeklyPercent, id }),

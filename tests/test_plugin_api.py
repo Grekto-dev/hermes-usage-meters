@@ -5,7 +5,9 @@ Run with Hermes's own Python (it ships fastapi/httpx):
 """
 import importlib.util
 import json
+import os
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -13,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".hermes" / "hermes-agent"))
+# Tests drive real Hermes code with fake credentials: never let it see the real home.
+os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="usage-meters-test-")
 import hermes_bootstrap  # noqa: F401,E402
 
 _spec = importlib.util.spec_from_file_location(
@@ -80,6 +84,10 @@ class Normalize(unittest.TestCase):
         self.assertEqual(entry["plan"], "Plus")
         self.assertEqual(entry["windows"][1]["kind"], "weekly")
 
+    def test_codex_rate_limit_keeps_the_meter(self):
+        entry = api.snapshot_to_entry("openai", self._snapshot([], reason="Rate limited; retry after 5m"))
+        self.assertEqual(entry["status"], "error")
+
     def test_unavailable(self):
         entry = api.snapshot_to_entry("anthropic", self._snapshot([], reason="API key"))
         self.assertEqual(entry["status"], "unavailable")
@@ -87,6 +95,153 @@ class Normalize(unittest.TestCase):
     def test_percent_clamped(self):
         self.assertEqual(api._window("k", "weekly", "x", 140.0, None)["used_percent"], 100.0)
         self.assertEqual(api._window("k", "weekly", "x", -3.0, None)["used_percent"], 0.0)
+
+
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "anthropic_usage_1pct.json").read_text())
+FAKE_TOKEN = "sk-ant-oat01-fake-test-token"
+
+
+def payload(**changes):
+    data = json.loads(json.dumps(FIXTURE))
+    data.update(changes)
+    return data
+
+
+class AnthropicThroughHermes(unittest.TestCase):
+    """The whole path with the real Hermes fetcher; only the token and the HTTP GET are fake."""
+
+    def fetch(self, response=None, error=None, token=FAKE_TOKEN):
+        from unittest import mock
+
+        import agent.account_usage as au
+
+        def get(_token):
+            if error is not None:
+                raise error
+            return response
+
+        with mock.patch.object(au, "resolve_anthropic_token", return_value=token), \
+                mock.patch.object(au, "_refresh_anthropic_usage_token", return_value=None), \
+                mock.patch.object(au, "_get_anthropic_usage_payload", side_effect=get):
+            return api._fetch_anthropic()
+
+    def used(self, entry):
+        return {(w["kind"], w["label"]): w["used_percent"] for w in entry["windows"]}
+
+    def http_error(self, code, headers=None):
+        import httpx
+
+        request = httpx.Request("GET", "https://api.anthropic.com/api/oauth/usage")
+        response = httpx.Response(code, headers=headers or {}, request=request)
+        return httpx.HTTPStatusError("x", request=request, response=response)
+
+    def test_one_percent_is_not_shown_as_exhausted(self):
+        entry = self.fetch(payload())
+        self.assertEqual(entry["status"], "ok")
+        self.assertEqual([w["used_percent"] for w in entry["windows"]], [1.0, 0.0, 0.0])
+
+    def test_model_scoped_weekly_comes_from_limits(self):
+        entry = self.fetch(payload())
+        fable = entry["windows"][2]
+        self.assertEqual((fable["kind"], fable["label"], fable["scope"]), ("weekly_model", "Fable", "model"))
+
+    def test_real_exhaustion_is_still_100(self):
+        data = payload()
+        data["five_hour"]["utilization"] = data["limits"][0]["percent"] = 100
+        self.assertEqual(self.fetch(data)["windows"][0]["used_percent"], 100.0)
+
+    def test_flat_fields_without_limits(self):
+        data = payload(limits=None)
+        self.assertEqual([w["used_percent"] for w in self.fetch(data)["windows"]], [1.0, 0.0])
+
+    def test_disagreeing_fields_are_unknown_not_guessed(self):
+        data = payload()
+        data["limits"][0]["percent"] = 100  # flat field says 1
+        entry = self.fetch(data)
+        self.assertIsNone(entry["windows"][0]["used_percent"])
+        self.assertEqual(entry["primary"], entry["windows"][0]["key"])  # stays on the 5 h window: shows "—"
+
+    def test_nonsense_values_are_unknown(self):
+        for bad in (None, "100", True, float("nan"), -1, 10000):
+            data = payload(limits=None)
+            data["five_hour"]["utilization"] = bad
+            windows = self.fetch(data)["windows"]
+            five = [w["used_percent"] for w in windows if w["kind"] == "five_hour"]
+            self.assertIn(five, ([], [None]), bad)
+
+    def test_unrecognised_shape_is_an_error(self):
+        entry = self.fetch({"quota": {"used": 1}})
+        self.assertEqual((entry["status"], entry["windows"]), ("error", []))
+
+    def test_rate_limit_is_an_error_with_retry_delay(self):
+        entry = self.fetch(error=self.http_error(429, {"retry-after": "600"}))
+        self.assertEqual((entry["status"], entry["windows"]), ("error", []))
+        self.assertGreaterEqual(entry["retry_after_s"], 590)
+
+    def test_http_failure_is_an_error(self):
+        for code in (401, 500, 529):
+            entry = self.fetch(error=self.http_error(code))
+            self.assertEqual((entry["status"], entry["windows"]), ("error", []), code)
+
+    def test_no_credential(self):
+        self.assertEqual(self.fetch(token=None)["status"], "not_configured")
+
+
+class SnapshotOnlyFallback(unittest.TestCase):
+    """A Hermes that no longer hands us the response: its 100 may be a 1, so it is unknown."""
+
+    def test_ambiguous_100_is_unknown(self):
+        reset = datetime(2026, 12, 21, tzinfo=timezone.utc)
+        windows = [types.SimpleNamespace(label="Current session", used_percent=100.0, reset_at=reset, scope="account"),
+                   types.SimpleNamespace(label="Current week", used_percent=40.0, reset_at=reset, scope="account")]
+        entry = api.anthropic_fallback_entry(
+            types.SimpleNamespace(windows=windows, plan=None, unavailable_reason=None))
+        self.assertEqual([w["used_percent"] for w in entry["windows"]], [None, 40.0])
+
+
+class Staleness(unittest.TestCase):
+    def setUp(self):
+        api._SLOTS.clear()
+        self._orig = api.FETCHERS["anthropic"]
+
+    def tearDown(self):
+        api.FETCHERS["anthropic"] = self._orig
+
+    def good(self, used=80.0, resets_in=3600.0):
+        return api._entry("anthropic", "ok", windows=[
+            api._window("a", "five_hour", "s", used, time.time() + resets_in)])
+
+    def run_refresh(self, result):
+        api.FETCHERS["anthropic"] = lambda: result
+        home = api._current_home()
+        api._refresh(home, "anthropic")
+        return api._slot(home, "anthropic")
+
+    def test_value_from_a_finished_window_is_dropped(self):
+        self.run_refresh(self.good(used=100.0, resets_in=-60))
+        api.FETCHERS["anthropic"] = lambda: api._entry("anthropic", "error", message="down")
+        view = api.provider_view("anthropic")
+        self.assertIsNone(view["windows"][0]["used_percent"])
+
+    def test_retry_after_is_honoured(self):
+        calls = []
+        slot = self.run_refresh({**api._entry("anthropic", "error", message="429"), "retry_after_s": 900})
+        api.FETCHERS["anthropic"] = lambda: calls.append(1)
+        slot.data["checked_at"] = time.time() - 600
+        api.provider_view("anthropic", force=True)
+        time.sleep(0.1)
+        self.assertEqual(calls, [])
+
+    def test_brief_credential_gap_keeps_the_meter(self):
+        self.run_refresh(self.good())
+        slot = self.run_refresh(api._entry("anthropic", "not_configured"))
+        self.assertEqual((slot.data["status"], slot.data["stale"]), ("ok", True))
+
+    def test_long_credential_gap_removes_the_meter(self):
+        slot = self.run_refresh(self.good())
+        slot.data["fetched_at"] -= 3600
+        slot = self.run_refresh(api._entry("anthropic", "not_configured"))
+        self.assertEqual(slot.data["status"], "not_configured")
 
 
 class Cache(unittest.TestCase):
