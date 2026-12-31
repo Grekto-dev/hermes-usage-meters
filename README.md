@@ -50,6 +50,7 @@ What you may want to know before installing:
 - **Multi-account discovery.** Reads the profile's credential pool through the public `agent.credential_pool` API for Anthropic and OpenAI (read-only queries when more than one account is present). Dead rows and API keys are skipped; duplicate Codex principals and duplicate tokens are counted once. Google is never pooled.
 - **Status-bar height.** The desktop half injects one CSS rule that raises the app's status bar from `1.25rem` to `1.75rem` so the double rings fit. It is removed when the plugin is disabled. The SDK has no hook for the status-bar height yet.
 - **Multi-profile gateways.** In a multiplexed gateway, the background thread enters the profile's credential scope through the public `agent.secret_scope` API before asking Hermes for usage.
+- **No self-updater.** The plugin never fetches updates or replaces its own files. For manual clones, `scripts/update.sh` is an optional standalone helper that you run yourself.
 
 ## Install
 
@@ -64,6 +65,19 @@ hermes plugins enable usage-meters
 Then, in the desktop app: **Hermes Market → Plugins → ⋯ → Reload local plugins**, and switch **Usage meters** on (the desktop half is opt-in).
 
 Requires Hermes `>=1.0.3`. `hermes plugins validate` warns about the private import described above.
+
+## Updating
+
+For manual git clones, run the standalone updater script:
+
+```bash
+~/hermes-usage-meters/scripts/update.sh --check   # check without modifying files
+~/hermes-usage-meters/scripts/update.sh           # fast-forward pull, validate, and reload
+```
+
+Flags: `--check`, `--skip-validate`, `--skip-reload`, `--help`.
+
+The script only performs fast-forward pulls (`git merge --ff-only`), refuses dirty or diverged checkouts, and tells you if `hermes gateway restart` is needed to load backend API changes. The plugin itself never runs this script.
 
 ## Tests
 
@@ -81,6 +95,7 @@ plugin.yaml              manifest
 __init__.py              no-op register() (no tools or hooks)
 dashboard/plugin_api.py  backend: /api/plugins/usage-meters/{usage,refresh}
 desktop/plugin.js        status-bar rings, tooltip and panel (plugin SDK only)
+scripts/update.sh        optional manual updater for git clones (never run by the plugin)
 tests/fixtures/          real (trimmed) Anthropic response at 0.9 % used
 ```
 
