@@ -20,7 +20,9 @@ background (the last value is returned immediately and renewed once its TTL expi
 
 from __future__ import annotations
 
+import base64
 import contextvars
+import hashlib
 import json
 import logging
 import math
@@ -57,6 +59,7 @@ OVERAGE_CEILING = 105.0      # above this a "percentage" is not a percentage
 
 PROVIDER_ORDER = ("anthropic", "openai", "google")
 PROVIDER_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI", "google": "Google"}
+HERMES_SLUGS = {"anthropic": "anthropic", "openai": "openai-codex"}
 
 
 # ── common shape ─────────────────────────────────────────────────────────────
@@ -182,14 +185,23 @@ def _from_hermes(pid: str, snapshot: Any, errors: list[BaseException]) -> dict[s
     return snapshot_to_entry(pid, snapshot)
 
 
-def _fetch_via_hermes(pid: str, hermes_slug: str) -> dict[str, Any]:
+def _fetch_via_hermes(
+    pid: str, hermes_slug: str, *,
+    api_key: Optional[str] = None, base_url: Optional[str] = None, read_only: bool = False,
+) -> dict[str, Any]:
     try:
         from agent.account_usage import fetch_account_usage
     except Exception:  # a Hermes without this module (older version)
         return _entry(pid, "error", message="this Hermes version has no account usage API")
 
     errors: list[BaseException] = []
-    return _from_hermes(pid, fetch_account_usage(hermes_slug, on_error=errors.append), errors)
+    kwargs: dict[str, Any] = {"on_error": errors.append}
+    if api_key:
+        kwargs["api_key"] = api_key
+        kwargs["read_only"] = read_only
+    if base_url:
+        kwargs["base_url"] = base_url
+    return _from_hermes(pid, fetch_account_usage(hermes_slug, **kwargs), errors)
 
 
 # ── Anthropic ────────────────────────────────────────────────────────────────
@@ -286,7 +298,9 @@ def _retry_after(headers: Any) -> float:
     return seconds if seconds > 0 else DEFAULT_BACKOFF_S
 
 
-def _fetch_anthropic() -> dict[str, Any]:
+def _fetch_anthropic(
+    *, api_key: Optional[str] = None, base_url: Optional[str] = None, read_only: bool = False,
+) -> dict[str, Any]:
     """Hermes resolves, refreshes and calls; the plugin only keeps the response body.
 
     ``_UsageAttempt`` is the per-fetch object Hermes passes the response through. It is a
@@ -296,7 +310,7 @@ def _fetch_anthropic() -> dict[str, Any]:
         import httpx
         from agent.account_usage import _UsageAttempt, fetch_account_usage
     except Exception:
-        entry = _fetch_via_hermes("anthropic", "anthropic")
+        entry = _fetch_via_hermes("anthropic", "anthropic", api_key=api_key, base_url=base_url, read_only=read_only)
         for window in entry["windows"]:
             if window["used_percent"] == 100.0:
                 window["used_percent"] = None
@@ -318,7 +332,13 @@ def _fetch_anthropic() -> dict[str, Any]:
 
     attempt = KeepResponse()
     errors: list[BaseException] = []
-    snapshot = fetch_account_usage("anthropic", on_error=errors.append, _attempt=attempt)
+    kwargs: dict[str, Any] = {"on_error": errors.append, "_attempt": attempt}
+    if api_key:
+        kwargs["api_key"] = api_key
+        kwargs["read_only"] = read_only
+    if base_url:
+        kwargs["base_url"] = base_url
+    snapshot = fetch_account_usage("anthropic", **kwargs)
 
     if attempt.payload is not None:
         windows = parse_anthropic_usage(attempt.payload)
@@ -333,8 +353,10 @@ def _fetch_anthropic() -> dict[str, Any]:
     return entry
 
 
-def _fetch_openai() -> dict[str, Any]:
-    return _fetch_via_hermes("openai", "openai-codex")
+def _fetch_openai(
+    *, api_key: Optional[str] = None, base_url: Optional[str] = None, read_only: bool = False,
+) -> dict[str, Any]:
+    return _fetch_via_hermes("openai", "openai-codex", api_key=api_key, base_url=base_url, read_only=read_only)
 
 
 # ── Google (agy, headless) ───────────────────────────────────────────────────
@@ -462,6 +484,126 @@ FETCHERS: dict[str, Callable[[], dict[str, Any]]] = {
 }
 
 
+# ── account discovery ────────────────────────────────────────────────────────
+
+class _AccountRef:
+    __slots__ = ("provider", "account_id", "account_label", "api_key", "base_url", "explicit")
+
+    def __init__(
+        self,
+        provider: str,
+        account_id: Optional[str],
+        account_label: Optional[str],
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        explicit: bool = False,
+    ) -> None:
+        self.provider = provider
+        self.account_id = account_id
+        self.account_label = account_label
+        self.api_key = api_key
+        self.base_url = base_url
+        self.explicit = explicit
+
+    @property
+    def slot_key(self) -> str:
+        return self.account_id or ""
+
+
+def _codex_principal_key(token: str) -> Optional[str]:
+    """Non-secret ``(chatgpt_account_id, user/sub)`` decoded from a Codex JWT payload.
+
+    Used only to avoid counting two logins of the same workspace member as two meters;
+    never verifies signatures and never stores or logs the token.
+    """
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    auth_claims = claims.get("https://api.openai.com/auth")
+    if not isinstance(auth_claims, dict):
+        return None
+    account_id = auth_claims.get("chatgpt_account_id")
+    user_id = auth_claims.get("chatgpt_user_id")
+    subject = user_id if isinstance(user_id, str) and user_id.strip() else claims.get("sub")
+    if not (isinstance(account_id, str) and account_id.strip() and isinstance(subject, str) and subject.strip()):
+        return None
+    return f"codex:{account_id.strip()}:{subject.strip()}"
+
+
+def _dedupe_key(pid: str, token: str) -> str:
+    if pid == "openai":
+        if principal := _codex_principal_key(token):
+            return principal
+    return f"fp:{hashlib.sha256(token.encode('utf-8')).hexdigest()}"
+
+
+def discover_accounts(pid: str, home: Optional[str] = None) -> list[_AccountRef]:
+    """List the accounts to meter for *pid*, in Hermes priority order.
+
+    Google stays single-account (Antigravity forbids account pooling). Anthropic and OpenAI
+    read the profile's credential pool via the public ``agent.credential_pool`` API. Only
+    live OAuth credentials are eligible for plan-usage meters.
+    """
+    slug = HERMES_SLUGS.get(pid)
+    if not slug:
+        return [_AccountRef(pid, None, None)]
+    home = home or _current_home()
+    try:
+        from agent.credential_pool import AUTH_TYPE_OAUTH, STATUS_DEAD, load_pool
+
+        with _secret_scope(home):
+            pool = load_pool(slug)
+            entries = pool.entries()
+    except Exception as exc:
+        log.warning("credential pool unavailable for %s: %s", pid, type(exc).__name__)
+        return [_AccountRef(pid, None, None)]
+
+    if not entries:
+        return [_AccountRef(pid, None, None)]
+
+    seen: set[str] = set()
+    ordered = sorted(enumerate(entries), key=lambda item: (getattr(item[1], "priority", 0), item[0]))
+    found: list[tuple[Optional[str], Optional[str], str, Optional[str]]] = []
+    for _, entry in ordered:
+        if getattr(entry, "auth_type", None) != AUTH_TYPE_OAUTH:
+            continue
+        if getattr(entry, "last_status", None) == STATUS_DEAD:
+            continue
+        token = str(getattr(entry, "runtime_api_key", "") or "").strip()
+        if not token:
+            continue
+        key = _dedupe_key(pid, token)
+        if key in seen:
+            continue
+        seen.add(key)
+        raw_id = str(getattr(entry, "id", "") or "").strip() or None
+        raw_label = str(getattr(entry, "label", "") or "").strip() or raw_id
+        raw_base = str(getattr(entry, "runtime_base_url", "") or "").strip() or None
+        found.append((raw_id, raw_label, token, raw_base))
+
+    if not found:
+        return []
+    explicit = len(found) > 1
+    return [
+        _AccountRef(
+            pid,
+            account_id=account_id,
+            account_label=account_label,
+            api_key=token if explicit else None,
+            base_url=base_url if explicit else None,
+            explicit=explicit,
+        )
+        for account_id, account_label, token, base_url in found
+    ]
+
+
 # ── cache with background refresh ────────────────────────────────────────────
 
 class _Slot:
@@ -471,8 +613,8 @@ class _Slot:
         self.lock = threading.Lock()
 
 
-# One slot per (Hermes home, provider): different profiles may use different accounts.
-_SLOTS: dict[tuple[str, str], _Slot] = {}
+# One slot per (Hermes home, provider, account id): different profiles and accounts are isolated.
+_SLOTS: dict[tuple[str, str, str], _Slot] = {}
 _SLOTS_LOCK = threading.Lock()
 
 
@@ -485,9 +627,17 @@ def _current_home() -> str:
         return str(Path.home() / ".hermes")
 
 
-def _slot(home: str, pid: str) -> _Slot:
+def _slot(home: str, pid: str, account_key: str = "") -> _Slot:
     with _SLOTS_LOCK:
-        return _SLOTS.setdefault((home, pid), _Slot())
+        return _SLOTS.setdefault((home, pid, account_key), _Slot())
+
+
+def _prune_slots(home: str, pid: str, active_keys: set[str]) -> None:
+    with _SLOTS_LOCK:
+        stale = [k for k in _SLOTS if k[0] == home and k[1] == pid and k[2] not in active_keys]
+        for key in stale:
+            if not _SLOTS[key].refreshing:
+                del _SLOTS[key]
 
 
 @contextmanager
@@ -537,11 +687,17 @@ def _expire(data: dict[str, Any], now: float) -> tuple[dict[str, Any], bool]:
     return {**data, "windows": windows, "primary": _pick_primary(windows)}, True
 
 
-def _refresh(home: str, pid: str) -> None:
-    slot = _slot(home, pid)
+def _refresh(home: str, pid: str, account: Optional[_AccountRef] = None) -> None:
+    account_key = account.slot_key if account is not None else ""
+    slot = _slot(home, pid, account_key)
     try:
         with _secret_scope(home):
-            result = FETCHERS[pid]()
+            if account is not None and account.explicit:
+                result = FETCHERS[pid](
+                    api_key=account.api_key, base_url=account.base_url, read_only=True,
+                )
+            else:
+                result = FETCHERS[pid]()
     except Exception as exc:  # fail-open: never takes the gateway down
         log.warning("usage fetch failed for %s: %s", pid, type(exc).__name__)
         result = _entry(pid, "error", message=type(exc).__name__)
@@ -561,43 +717,68 @@ def _refresh(home: str, pid: str) -> None:
         slot.refreshing = False
 
 
-def _kick(home: str, pid: str) -> None:
-    slot = _slot(home, pid)
+def _kick(home: str, pid: str, account: Optional[_AccountRef] = None) -> None:
+    account_key = account.slot_key if account is not None else ""
+    slot = _slot(home, pid, account_key)
     with slot.lock:
         if slot.refreshing:
             return
         slot.refreshing = True
     # copy_context: carries the request's profile/credential scope into the thread.
     ctx = contextvars.copy_context()
+    name = f"usage-meters-{pid}-{account_key}" if account_key else f"usage-meters-{pid}"
     threading.Thread(
-        target=ctx.run, args=(_refresh, home, pid), name=f"usage-meters-{pid}", daemon=True,
+        target=ctx.run, args=(_refresh, home, pid, account), name=name, daemon=True,
     ).start()
 
 
-def provider_view(pid: str, *, force: bool = False, home: Optional[str] = None) -> dict[str, Any]:
-    home = home or _current_home()
-    slot = _slot(home, pid)
+def _account_view(
+    home: str, pid: str, account: _AccountRef, account_count: int, *, force: bool = False,
+) -> dict[str, Any]:
+    slot = _slot(home, pid, account.slot_key)
     with slot.lock:
         data = slot.data
         refreshing = slot.refreshing
     now = time.time()
+    meta = {
+        "account_id": account.account_id,
+        "account_label": account.account_label,
+        "account_count": account_count,
+    }
     if data is None:
         if not refreshing:
-            _kick(home, pid)
-        return {"id": pid, "label": PROVIDER_LABELS[pid], "status": "loading", "plan": None,
+            _kick(home, pid, account)
+        return {"id": pid, "label": PROVIDER_LABELS[pid], **meta, "status": "loading", "plan": None,
                 "message": None, "windows": [], "primary": None, "fetched_at": None}
     age = now - data.get("checked_at", data["fetched_at"])
     view, expired = _expire(data, now)
     early = (force or expired) and data.get("retry_after_s") is None and age >= MIN_FORCE_INTERVAL_S
     if early or age >= _ttl(pid, data):
-        _kick(home, pid)
-    return {**view, "refreshing": refreshing}
+        _kick(home, pid, account)
+    return {**view, **meta, "refreshing": refreshing}
+
+
+def provider_views(pid: str, *, force: bool = False, home: Optional[str] = None) -> list[dict[str, Any]]:
+    home = home or _current_home()
+    accounts = discover_accounts(pid, home)
+    _prune_slots(home, pid, {a.slot_key for a in accounts})
+    count = len(accounts)
+    return [_account_view(home, pid, account, count, force=force) for account in accounts]
+
+
+def provider_view(pid: str, *, force: bool = False, home: Optional[str] = None) -> dict[str, Any]:
+    views = provider_views(pid, force=force, home=home)
+    if views:
+        return views[0]
+    return {**_entry(pid, "not_configured"), "account_id": None, "account_label": None, "account_count": 0}
 
 
 def all_views(*, force: bool = False) -> dict[str, Any]:
     home = _current_home()
-    return {"providers": [provider_view(pid, force=force, home=home) for pid in PROVIDER_ORDER],
-            "server_time": time.time()}
+    providers: list[dict[str, Any]] = []
+    for pid in PROVIDER_ORDER:
+        providers.extend(provider_views(pid, force=force, home=home))
+    return {"providers": providers, "server_time": time.time()}
 
 
 @router.get("/usage")

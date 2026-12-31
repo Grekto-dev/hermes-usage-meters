@@ -4,11 +4,13 @@ Plan usage meters for **Anthropic**, **OpenAI** (Codex) and **Google** (Antigrav
 
 ![Status bar with the three meters](docs/status-bar.png)
 
-Each provider gets one double ring:
+Each account gets one double ring:
 
 - **outer ring**: the last-5-hours window, in the provider's colour (Anthropic `#DF735C`, Google `#4285F4`, OpenAI `#C4C7CC`);
 - **inner ring**: the weekly window, in a darker shade of the same colour;
 - both turn red at 90% or more.
+
+When more than one live OAuth account is registered in Hermes for **Anthropic** or **OpenAI**, one meter is shown per account side by side in Hermes priority order, and the top of that provider's popover (and tooltip) shows each account's saved name from Hermes. Providers with a single account keep the compact header without an account name. Google stays single-account (`agy`).
 
 The number next to the ring is the 5-hour percentage. Hover for a tooltip (percentage used, when it resets, weekly usage). Click for the full panel, one bar per window (5 h, weekly, per model):
 
@@ -44,7 +46,8 @@ What you may want to know before installing:
 
 - **Network.** Through Hermes: the Anthropic OAuth usage endpoint and the ChatGPT/Codex usage endpoint. Through `agy`: whatever Google's CLI calls for `/usage`. The plugin makes no other network calls and sends no telemetry.
 - **Shell command.** It runs `agy -p "/usage" --output-format json` (about 7 s, ~4 s of CPU) in `~/.hermes/plugin-data/usage-meters/`. Nothing else is executed.
-- **Background work.** One short-lived thread per provider refreshes an in-memory cache: Anthropic at most every 3 min, OpenAI every 90 s, Google every 5 min. The manual refresh button has a 15 s floor. Nothing is written to disk.
+- **Background work.** One short-lived thread per metered account refreshes an in-memory cache: Anthropic at most every 3 min, OpenAI every 90 s, Google every 5 min. The manual refresh button has a 15 s floor. Nothing is written to disk.
+- **Multi-account discovery.** Reads the profile's credential pool through the public `agent.credential_pool` API for Anthropic and OpenAI (read-only queries when more than one account is present). Dead rows and API keys are skipped; duplicate Codex principals and duplicate tokens are counted once. Google is never pooled.
 - **Status-bar height.** The desktop half injects one CSS rule that raises the app's status bar from `1.25rem` to `1.75rem` so the double rings fit. It is removed when the plugin is disabled. The SDK has no hook for the status-bar height yet.
 - **Multi-profile gateways.** In a multiplexed gateway, the background thread enters the profile's credential scope through the public `agent.secret_scope` API before asking Hermes for usage.
 

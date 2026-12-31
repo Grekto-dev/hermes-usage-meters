@@ -201,10 +201,17 @@ class SnapshotOnlyFallback(unittest.TestCase):
 
 class Staleness(unittest.TestCase):
     def setUp(self):
+        from unittest import mock
+
         api._SLOTS.clear()
         self._orig = api.FETCHERS["anthropic"]
+        self._pool_patch = mock.patch.object(
+            api, "discover_accounts", return_value=[api._AccountRef("anthropic", None, None)],
+        )
+        self._pool_patch.start()
 
     def tearDown(self):
+        self._pool_patch.stop()
         api.FETCHERS["anthropic"] = self._orig
 
     def good(self, used=80.0, resets_in=3600.0):
@@ -293,6 +300,158 @@ class Cache(unittest.TestCase):
             time.sleep(0.02)
         self.assertTrue(slot.data["stale"])
         self.assertEqual(slot.data["status"], "ok")
+
+
+class MultiAccount(unittest.TestCase):
+    def setUp(self):
+        api._SLOTS.clear()
+        self._orig_anthropic = api.FETCHERS["anthropic"]
+        self._orig_openai = api.FETCHERS["openai"]
+        self._orig_google = api.FETCHERS["google"]
+
+    def tearDown(self):
+        api.FETCHERS["anthropic"] = self._orig_anthropic
+        api.FETCHERS["openai"] = self._orig_openai
+        api.FETCHERS["google"] = self._orig_google
+
+    def _entry(self, eid, label, token, *, auth_type="oauth", priority=0, last_status="ok", base_url=None):
+        return types.SimpleNamespace(
+            id=eid, label=label, auth_type=auth_type, priority=priority,
+            last_status=last_status, runtime_api_key=token, runtime_base_url=base_url,
+        )
+
+    def _codex_jwt(self, account_id, user_id, extra="a"):
+        import base64
+
+        def b64(obj):
+            return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+        return f"{b64({'alg': 'none'})}.{b64({'https://api.openai.com/auth': {'chatgpt_account_id': account_id, 'chatgpt_user_id': user_id}, 'jti': extra})}.sig"
+
+    def _patch_pool(self, mapping):
+        from unittest import mock
+
+        class FakePool:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def entries(self):
+                return list(self._rows)
+
+        return mock.patch("agent.credential_pool.load_pool", side_effect=lambda slug: FakePool(mapping.get(slug, [])))
+
+    def test_google_is_never_pooled(self):
+        with self._patch_pool({"google": [self._entry("g1", "a", "tok1"), self._entry("g2", "b", "tok2")]}) as loader:
+            refs = api.discover_accounts("google")
+        loader.assert_not_called()
+        self.assertEqual(len(refs), 1)
+        self.assertIsNone(refs[0].account_label)
+        self.assertFalse(refs[0].explicit)
+
+    def test_single_oauth_entry_uses_implicit_fetch(self):
+        rows = [
+            self._entry("a1", "personal", "tok-1", priority=0),
+            self._entry("k1", "api", "sk-ant-api-1", auth_type="api_key", priority=1),
+        ]
+        with self._patch_pool({"anthropic": rows}):
+            refs = api.discover_accounts("anthropic")
+        self.assertEqual(len(refs), 1)
+        self.assertEqual((refs[0].account_id, refs[0].account_label, refs[0].explicit), ("a1", "personal", False))
+
+    def test_dead_entry_skipped_exhausted_entry_kept(self):
+        rows = [
+            self._entry("d1", "revoked", "tok-dead", last_status="dead", priority=0),
+            self._entry("e1", "cooling", "tok-1", last_status="exhausted", priority=1),
+            self._entry("o1", "backup", "tok-2", last_status="ok", priority=2),
+        ]
+        with self._patch_pool({"anthropic": rows}):
+            refs = api.discover_accounts("anthropic")
+        self.assertEqual([r.account_label for r in refs], ["cooling", "backup"])
+        self.assertTrue(all(r.explicit for r in refs))
+
+    def test_multiple_entries_sorted_by_priority_and_deduped(self):
+        rows = [
+            self._entry("b", "claude_code", "tok-b", priority=1),
+            self._entry("a", "hcnogueira", "tok-a", priority=0),
+            self._entry("c", "dup_of_a", "tok-a", priority=2),
+        ]
+        with self._patch_pool({"anthropic": rows}):
+            refs = api.discover_accounts("anthropic")
+        self.assertEqual([(r.account_id, r.account_label) for r in refs], [("a", "hcnogueira"), ("b", "claude_code")])
+
+    def test_codex_dedupes_same_principal_keeps_distinct(self):
+        t1 = self._codex_jwt("acct-1", "user-1", extra="one")
+        t1_dup = self._codex_jwt("acct-1", "user-1", extra="two")
+        t2 = self._codex_jwt("acct-2", "user-2", extra="three")
+        rows = [
+            self._entry("1", "primary", t1, priority=0),
+            self._entry("2", "alias", t1_dup, priority=1),
+            self._entry("3", "work", t2, priority=2),
+        ]
+        with self._patch_pool({"openai-codex": rows}):
+            refs = api.discover_accounts("openai")
+        self.assertEqual([r.account_label for r in refs], ["primary", "work"])
+
+    def test_all_views_groups_accounts_isolates_cache_and_hides_secrets(self):
+        rows = {
+            "anthropic": [
+                self._entry("a1", "hcnogueira", "secret-tok-1", priority=0),
+                self._entry("a2", "claude_code", "secret-tok-2", priority=1),
+            ],
+            "openai-codex": [
+                self._entry("o1", "device_code", "secret-tok-o1", priority=0, base_url="https://example.invalid/codex"),
+            ],
+        }
+        calls = []
+
+        def fake_anthropic(*, api_key=None, base_url=None, read_only=False):
+            calls.append(("anthropic", api_key, read_only))
+            if api_key == "secret-tok-1":
+                return api._entry("anthropic", "ok", windows=[api._window("w1", "five_hour", "s", 12.0, time.time() + 3600)])
+            return {**api._entry("anthropic", "error", message="HTTP 429"), "retry_after_s": 300}
+
+        def fake_openai(*, api_key=None, base_url=None, read_only=False):
+            calls.append(("openai", api_key, read_only))
+            return api._entry("openai", "ok", plan="Plus",
+                              windows=[api._window("w", "five_hour", "Session", 5.0, time.time() + 3600)])
+
+        api.FETCHERS["anthropic"] = fake_anthropic
+        api.FETCHERS["openai"] = fake_openai
+        api.FETCHERS["google"] = lambda: api._entry("google", "not_configured")
+
+        with self._patch_pool(rows):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                result = api.all_views()
+                if all(p["status"] != "loading" for p in result["providers"]):
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("timeout waiting for multi-account refresh")
+
+        providers = result["providers"]
+        self.assertEqual([(p["id"], p["account_id"], p["account_label"], p["account_count"]) for p in providers], [
+            ("anthropic", "a1", "hcnogueira", 2),
+            ("anthropic", "a2", "claude_code", 2),
+            ("openai", "o1", "device_code", 1),
+            ("google", None, None, 1),
+        ])
+        self.assertEqual(providers[0]["status"], "ok")
+        self.assertEqual(providers[1]["status"], "error")
+        self.assertIn(("anthropic", "secret-tok-1", True), calls)
+        self.assertIn(("anthropic", "secret-tok-2", True), calls)
+        self.assertIn(("openai", None, False), calls)
+        wire = json.dumps(result)
+        for secret in ("secret-tok-1", "secret-tok-2", "secret-tok-o1", "example.invalid"):
+            self.assertNotIn(secret, wire)
+
+        # Renaming an account updates the view without re-fetching, and removing prunes the idle slot.
+        rows["anthropic"] = [self._entry("a1", "renamed", "secret-tok-1", priority=0)]
+        with self._patch_pool(rows):
+            after = api.provider_views("anthropic")
+        self.assertEqual(len(after), 1)
+        self.assertEqual((after[0]["account_label"], after[0]["account_count"]), ("renamed", 1))
+        self.assertNotIn((api._current_home(), "anthropic", "a2"), api._SLOTS)
 
 
 class SecretScope(unittest.TestCase):

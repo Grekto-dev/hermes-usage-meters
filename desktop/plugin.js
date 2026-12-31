@@ -1,7 +1,9 @@
 /**
  * usage-meters — desktop half.
  *
- * Three meters (Anthropic, OpenAI, Google) in the status bar. Each is a double progress
+ * Plan usage meters (Anthropic, OpenAI, Google) in the status bar. When a provider has
+ * multiple accounts saved in Hermes, one meter per account appears side by side and each
+ * popover shows that account's saved name at the top. Each meter is a double progress
  * ring: the outer ring is the 5-hour window, the inner (darker) ring is the weekly
  * window. Hovering shows a tooltip (how much was used and when it resets); clicking
  * opens a panel with every window (5 h, weekly, per model), each with its own bar.
@@ -171,6 +173,20 @@ export function windowLabel(w, t) {
   return w.group ? `${w.group} · ${base}` : base
 }
 
+/** Visible meter entries for one provider, preserving backend (priority) order. */
+export function visibleProviderEntries(data, id) {
+  return (data?.providers ?? []).filter(
+    p => p.id === id && p.status !== 'not_configured' && p.status !== 'unavailable'
+  )
+}
+
+/** Account name shown at the top of the panel only when the provider has >1 account. */
+export function panelAccountLabel(provider, showAccount) {
+  if (!showAccount) return null
+  const label = typeof provider?.account_label === 'string' ? provider.account_label.trim() : ''
+  return label || null
+}
+
 // ── UI ───────────────────────────────────────────────────────────────────────
 
 function useUsage(ctx) {
@@ -265,20 +281,30 @@ function WindowRow({ w, id, locale, t }) {
   })
 }
 
-function Panel({ provider, locale, t, onRefresh, refreshing }) {
+function Panel({ provider, showAccount = false, locale, t, onRefresh, refreshing }) {
   const updated = provider.fetched_at
     ? new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).format(new Date(provider.fetched_at * 1000))
     : null
   const heading = [provider.label, provider.plan].filter(Boolean).join(' · ')
+  const accountLabel = panelAccountLabel(provider, showAccount)
   return jsxs('div', {
     className: 'flex w-72 flex-col gap-3 p-3',
     children: [
       jsxs('div', {
-        className: 'flex items-center justify-between gap-2',
+        className: cn('flex justify-between gap-2', accountLabel ? 'items-start' : 'items-center'),
         children: [
           jsxs('div', {
-            className: 'min-w-0 truncate text-xs text-(--ui-text-tertiary)',
-            children: [`${t('title')} · `, jsx('span', { className: 'text-(--ui-text-secondary)', children: heading })]
+            className: 'min-w-0 flex-1',
+            children: [
+              accountLabel && jsx('div', {
+                className: 'truncate text-xs font-medium text-(--ui-text-primary)',
+                children: accountLabel
+              }),
+              jsxs('div', {
+                className: 'min-w-0 truncate text-xs text-(--ui-text-tertiary)',
+                children: [`${t('title')} · `, jsx('span', { className: 'text-(--ui-text-secondary)', children: heading })]
+              })
+            ]
           }),
           jsx(Tip, {
             label: t('refresh'),
@@ -302,11 +328,13 @@ function Panel({ provider, locale, t, onRefresh, refreshing }) {
   })
 }
 
-function TipBody({ provider, locale, t }) {
+function TipBody({ provider, showAccount = false, locale, t }) {
+  const accountLabel = panelAccountLabel(provider, showAccount)
+  const name = accountLabel ? `${provider.label} (${accountLabel})` : provider.label
   const primary = primaryWindow(provider)
-  if (provider.status === 'loading') return jsx('div', { children: `${provider.label} · ${t('loading')}` })
+  if (provider.status === 'loading') return jsx('div', { children: `${name} · ${t('loading')}` })
   if (!primary || primary.used_percent == null) {
-    return jsx('div', { children: `${provider.label} · ${provider.message || t('unavailable')}` })
+    return jsx('div', { children: `${name} · ${provider.message || t('unavailable')}` })
   }
   const what = primary.kind === 'weekly' ? t('tipWeekly') : t('tipFiveHour')
   const weekly = weeklyWindow(provider)
@@ -315,7 +343,7 @@ function TipBody({ provider, locale, t }) {
   return jsxs('div', {
     className: 'flex flex-col gap-0.5',
     children: [
-      jsx('div', { children: `${provider.label} · ${t('tipUsed', roundPercent(primary.used_percent), what)}${scope}` }),
+      jsx('div', { children: `${name} · ${t('tipUsed', roundPercent(primary.used_percent), what)}${scope}` }),
       reset && jsx('div', { className: 'opacity-70', children: reset }),
       weekly && jsx('div', {
         className: 'mt-1',
@@ -326,20 +354,52 @@ function TipBody({ provider, locale, t }) {
   })
 }
 
-function Meter({ ctx, id }) {
-  const t = usePluginI18n(ID)
-  const locale = useLocale()
-  const usage = useUsage(ctx)
-  const provider = usage.data?.providers?.find(p => p.id === id)
-
-  // Not signed in / CLI missing: the meter disappears instead of showing a "—".
-  if (!provider || provider.status === 'not_configured' || provider.status === 'unavailable') return null
-
+function AccountMeter({ provider, showAccount, locale, t, onRefresh, refreshing }) {
   const primary = primaryWindow(provider)
   const percent = roundPercent(primary?.used_percent)
   const weekly = weeklyWindow(provider)
   const weeklyPercent = weekly ? roundPercent(weekly.used_percent) : undefined
+  const accountLabel = panelAccountLabel(provider, showAccount)
+  const ariaName = accountLabel ? `${provider.label} (${accountLabel})` : provider.label
 
+  return jsxs(Popover, {
+    children: [
+      jsx(Tip, {
+        label: jsx(TipBody, { provider, showAccount, locale, t }),
+        children: jsx(PopoverTrigger, {
+          asChild: true,
+          children: jsxs('button', {
+            type: 'button',
+            'aria-label': `${ariaName} ${percent == null ? '' : `${percent}%`}`.trim(),
+            className: cn(
+              'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
+              'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
+              (provider.status === 'error' || provider.stale) && 'opacity-60'
+            ),
+            children: [
+              jsx(Ring, { percent, weeklyPercent, id: provider.id }),
+              jsx('span', { children: percent == null ? '—' : `${percent}%` })
+            ]
+          })
+        })
+      }),
+      jsx(PopoverContent, {
+        side: 'top', align: 'end', sideOffset: 8, className: 'p-0', 'aria-label': t('title'),
+        children: jsx(Panel, { provider, showAccount, locale, t, onRefresh, refreshing })
+      })
+    ]
+  })
+}
+
+function Meter({ ctx, id }) {
+  const t = usePluginI18n(ID)
+  const locale = useLocale()
+  const usage = useUsage(ctx)
+  // Not signed in / CLI missing: the meter disappears instead of showing a "—".
+  const entries = visibleProviderEntries(usage.data, id)
+  if (entries.length === 0) return null
+
+  const showAccount = entries.length > 1
   const refresh = async () => {
     try {
       const fresh = await ctx.rest('/refresh', { method: 'POST' })
@@ -350,32 +410,18 @@ function Meter({ ctx, id }) {
     }
   }
 
-  return jsxs(Popover, {
-    children: [
-      jsx(Tip, {
-        label: jsx(TipBody, { provider, locale, t }),
-        children: jsx(PopoverTrigger, {
-          asChild: true,
-          children: jsxs('button', {
-            type: 'button',
-            'aria-label': `${provider.label} ${percent == null ? '' : `${percent}%`}`.trim(),
-            className: cn(
-              'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
-              'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
-              (provider.status === 'error' || provider.stale) && 'opacity-60'
-            ),
-            children: [
-              jsx(Ring, { percent, weeklyPercent, id }),
-              jsx('span', { children: percent == null ? '—' : `${percent}%` })
-            ]
-          })
-        })
-      }),
-      jsx(PopoverContent, {
-        side: 'top', align: 'end', sideOffset: 8, className: 'p-0', 'aria-label': t('title'),
-        children: jsx(Panel, { provider, locale, t, onRefresh: refresh, refreshing: usage.isFetching })
-      })
-    ]
+  if (!showAccount) {
+    return jsx(AccountMeter, {
+      provider: entries[0], showAccount: false, locale, t, onRefresh: refresh, refreshing: usage.isFetching
+    })
+  }
+  return jsx('div', {
+    className: 'inline-flex h-full items-stretch gap-0.5',
+    children: entries.map((provider, idx) =>
+      jsx(AccountMeter, {
+        provider, showAccount: true, locale, t, onRefresh: refresh, refreshing: usage.isFetching
+      }, provider.account_id ?? `${id}:${idx}`)
+    )
   })
 }
 
